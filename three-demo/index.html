@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>水波槽模擬器</title>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"
+  }
+}
+</script>
+
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+
+/* 這輪對話：全頁禁止反白選取文字，電子白板用手指/觸控筆操作時，
+   拖拉、快速點擊很容易誤觸選到文字（尤其是滑桿/按鈕旁邊的標籤），
+   選取狀態本身沒有任何教學用途，直接全部鎖掉比較乾淨。輸入框
+   （如果之後有）不受影響，因為 user-select:none 不會擋掉
+   <input type="text">/<textarea> 本身的游標與選取行為，這裡目前
+   也沒有這種欄位。 */
+html, body {
+  -webkit-user-select: none; -moz-user-select: none;
+  -ms-user-select: none; user-select: none;
+}
+
+:root {
+  --fs-large: clamp(16px, 1.6vw, 24px);
+  --fs-body:  clamp(14px, 1.3vw, 20px);
+  --fs-small: clamp(12px, 1.1vw, 17px);
+  --fs-mini:  clamp(10px, 0.9vw, 14px);
+
+  --bg:       #0d1017;
+  --panel-bg: rgba(8, 12, 20, 0.97);
+  --border:   rgba(40, 72, 120, 0.40);
+  --text:     #d8e4f2;
+  --text-dim: #546880;
+
+  --col-source:  #06d6a0;
+  --col-exp:     #ffd166;
+  --col-view:    #8ecdf5;
+  --col-display: #bd93f9;
+  --col-freq:    #06d6a0;
+  --col-speed:   #ffd166;
+  --col-lambda:  #bd93f9;
+
+  --left-w:  14vw;
+  --right-w: 22vw;
+
+  /* 按鈕最小點擊尺寸（電子白板手指友好）*/
+  --btn-h: clamp(48px, 6vh, 64px);
+}
+
+html, body {
+  width: 100%; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font-family: "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+}
+
+#three-canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* 俯視教學視角疊層：獨立 2D canvas，蓋在 3D canvas 上方，見
+   src/render/TopTeachingOverlay.js 開頭說明。pointer-events:none 讓
+   拖曳/縮放事件穿透到底下的 3D canvas，OrbitControls 才能繼續正常
+   運作（俯視鎖定的縮放/平移、拖離俯視自動退出教學視角都依賴這個）。
+   不設 z-index，讓它按 DOM 順序自然疊在 three-canvas 之上、左右面板
+   跟 stats-hud 之下（面板/HUD 在 DOM 裡本來就排在後面）。 */
+#top-teach-canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+
+/* 俯視教學視角專屬的浮動控制列：旋轉/反色/雙色這些只在教學視角裡有
+   意義的控制項，直接疊在畫面下方，不佔右側面板空間（見這輪對話的
+   調整）。跟 .float-btn 用同一種「半透明深色底 + 圓角膠囊」風格，
+   但固定深色底，不隨黑底白線/白底黑線的疊層配色改變，維持控制列本身
+   在兩種配色下都看得清楚，像影片播放器的控制列蓋在畫面上那樣。 */
+#top-teach-floating-controls {
+  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 8px; z-index: 6;
+  background: rgba(10,14,22,0.62); backdrop-filter: blur(10px);
+  padding: 8px 10px; border-radius: 16px;
+  border: 1px solid rgba(255,255,255,0.16);
+  pointer-events: auto;
+}
+.teach-float-btn {
+  min-height: 46px; padding: 6px 16px;
+  background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.22);
+  border-radius: 10px; color: #eaf2fb; font-family: inherit; font-size: var(--fs-small);
+  font-weight: 600; cursor: pointer; text-align: center; line-height: 1.3;
+  white-space: nowrap; transition: background 0.14s, border-color 0.14s;
+}
+.teach-float-btn:hover { background: rgba(255,255,255,0.14); }
+.teach-float-btn.active {
+  background: rgba(142,205,245,0.25); border-color: rgba(142,205,245,0.85); color: #fff;
+}
+
+/* 五個教學模式 Tab：最上層、最大、最好按（電子白板優先），跟其他
+   Tab 群組共用視覺語言但獨立成自己的一排，位置固定在畫面最上方
+   置中，切模式時不會跟其他控制項的版面搶位置。 */
+#mode-tab-bar {
+  position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+  z-index: 8; display: flex; gap: 6px;
+  background: var(--panel-bg); backdrop-filter: blur(14px);
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 6px; box-shadow: 0 4px 20px rgba(0,0,0,0.45);
+}
+.mode-tab {
+  min-width: 84px; min-height: var(--btn-h);
+  background: transparent; border: 1px solid transparent; border-radius: 7px;
+  color: var(--text-dim); font-family: inherit; font-size: var(--fs-body); font-weight: 700;
+  cursor: pointer; padding: 6px 16px;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.mode-tab:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+.mode-tab.active {
+  background: rgba(255,209,102,0.16); border-color: var(--col-exp); color: var(--col-exp);
+}
+
+/* 水槽區浮動播放／重設：左右各一組，方便電子白板兩側都能操作，
+   兩組是同一個狀態的兩個入口（不是各自獨立），跟俯視教學視角的
+   浮動控制列同一套視覺語言。 */
+.tank-transport {
+  position: fixed; top: 50%; transform: translateY(-50%);
+  z-index: 6; display: flex; flex-direction: column; gap: 8px;
+  background: rgba(10,14,22,0.55); backdrop-filter: blur(10px);
+  padding: 10px; border-radius: 16px;
+  border: 1px solid rgba(255,255,255,0.14);
+}
+#tank-transport-left  { left: calc(var(--left-w) + 14px); }
+#tank-transport-right { right: calc(var(--right-w) + 14px); }
+.transport-btn {
+  min-width: 64px; min-height: 58px;
+  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.20);
+  border-radius: 10px; color: #eaf2fb; font-family: inherit;
+  font-size: var(--fs-body); font-weight: 700; cursor: pointer;
+  transition: background 0.14s;
+}
+.transport-btn:hover { background: rgba(255,255,255,0.14); }
+.transport-btn.playpause { border-color: rgba(142,205,245,0.55); color: rgba(142,205,245,0.95); }
+.transport-btn.reset     { font-size: var(--fs-small); }
+
+/* ════════════════════════════════════════════════════════
+   左側面板
+   ════════════════════════════════════════════════════════ */
+#left-panel {
+  position: fixed; top: 0; left: 0;
+  width: var(--left-w); height: 100vh;
+  background: var(--panel-bg);
+  border-right: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  padding: 12px 10px 14px;
+  display: flex; flex-direction: column; gap: 7px;
+  box-shadow: 3px 0 20px rgba(0,0,0,0.40);
+  /* 內容較多時（例如基礎模式水面/光源按鈕都顯示）可能超出視窗高度，
+     捲軸刻意做成細細一條、看得到才知道要捲，不要整個隱藏——之前
+     完全隱藏捲軸，內容被捲出畫面外時完全沒有提示，是這輪要修正
+     的重點（老師反映找不到投影面按鈕，原因就是這個）。 */
+  overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(120,150,180,0.35) transparent;
+}
+#left-panel::-webkit-scrollbar { width: 5px; }
+#left-panel::-webkit-scrollbar-thumb { background: rgba(120,150,180,0.35); border-radius: 3px; }
+
+/* 控制按鈕 */
+.ctrl-btn {
+  width: 100%;
+  min-height: var(--btn-h);
+  background: rgba(255,255,255,0.05);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: var(--fs-body);
+  font-family: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s;
+}
+.ctrl-btn:hover  { background: rgba(255,255,255,0.10); }
+.ctrl-btn:active { background: rgba(60,110,190,0.30); }
+#btn-playpause { border-color: rgba(142,205,245,0.50); color: rgba(142,205,245,0.95); }
+#btn-reset     { border-color: rgba(80,120,160,0.30); font-size: var(--fs-small); }
+
+/* Stats HUD — 水槽區左下，低調 */
+#stats-hud {
+  position: fixed;
+  left: 10px;
+  bottom: 14px;
+  pointer-events: none;
+  font-family: "SF Mono", Menlo, monospace;
+  font-size: var(--fs-mini);
+  line-height: 1.9;
+  z-index: 5;
+}
+.hud-row { display: flex; gap: 10px; }
+.hud-label { color: rgba(90, 120, 150, 0.45); min-width: 40px; }
+.hud-value { color: rgba(130, 165, 195, 0.50); font-weight: 600; min-width: 55px; }
+
+/* 進階參數折疊 */
+#param-toggle {
+  width: 100%;
+  min-height: clamp(36px, 4vh, 44px);
+  background: rgba(255,255,255,0.02);
+  border: 1px dashed rgba(80,120,160,0.30);
+  border-radius: 5px;
+  color: var(--text-dim);
+  font-size: var(--fs-small);
+  font-family: inherit;
+  cursor: pointer;
+}
+#param-toggle:hover { color: var(--text); }
+
+#param-panel {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 6px 2px;
+}
+
+/* ════════════════════════════════════════════════════════
+   右側面板
+   ════════════════════════════════════════════════════════ */
+#right-panel {
+  position: fixed; top: 0; right: 0;
+  width: var(--right-w); height: 100vh;
+  background: var(--panel-bg);
+  border-left: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  padding: 12px 12px 14px;
+  display: flex; flex-direction: column; gap: 9px;
+  box-shadow: -3px 0 20px rgba(0,0,0,0.60);
+  overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(120,150,180,0.35) transparent;
+}
+#right-panel::-webkit-scrollbar { width: 5px; }
+#right-panel::-webkit-scrollbar-thumb { background: rgba(120,150,180,0.35); border-radius: 3px; }
+
+.panel-title { font-size: var(--fs-large); font-weight: 700; }
+.panel-sub   { font-size: var(--fs-mini); color: var(--text-dim); }
+
+/* 分區標題 */
+.sec-header {
+  display: flex; align-items: center; gap: 5px;
+  font-size: var(--fs-mini); font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.10em;
+  padding-bottom: 4px; border-bottom: 1px solid var(--border);
+}
+.sec-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
+.sec-source  .sec-dot { background: var(--col-source); }
+.sec-exp     .sec-dot { background: var(--col-exp); }
+.sec-view    .sec-dot { background: var(--col-view); }
+.sec-display .sec-dot { background: var(--col-display); }
+.sec-source  .sec-header { color: var(--col-source); }
+.sec-exp     .sec-header { color: var(--col-exp); }
+.sec-view    .sec-header { color: var(--col-view); }
+.sec-display .sec-header { color: var(--col-display); }
+
+/* Tab 群組（Source / Experiment）*/
+.tab-group {
+  display: flex; border: 1px solid var(--border);
+  border-radius: 6px; overflow: hidden;
+}
+.tab-btn {
+  flex: 1;
+  min-height: var(--btn-h);
+  background: transparent;
+  border: none; border-right: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--fs-small); font-family: inherit; font-weight: 600;
+  cursor: pointer; text-align: center; line-height: 1.35;
+  transition: background 0.14s, color 0.14s;
+}
+.tab-btn:last-child { border-right: none; }
+.tab-btn:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+.tab-btn:disabled { opacity: 0.30; cursor: not-allowed; }
+.source-tab.active[data-source="point"]  { background: rgba(6,214,160,0.15);  color: var(--col-source); }
+.source-tab.active[data-source="double"] { background: rgba(189,147,249,0.15); color: var(--col-display); }
+.source-tab.active[data-source="line"]   { background: rgba(255,209,102,0.15); color: var(--col-exp); }
+.exp-tab.active { background: rgba(255,209,102,0.12); color: var(--col-exp); }
+
+/* View 按鈕 */
+.view-group { display: flex; gap: 5px; flex-wrap: wrap; }
+.view-btn {
+  flex: 1; min-width: 76px;
+  min-height: var(--btn-h);
+  background: rgba(255,255,255,0.03);
+  border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text-dim);
+  font-size: var(--fs-small); font-family: inherit; font-weight: 600;
+  cursor: pointer; text-align: center; line-height: 1.35;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.view-btn:hover { background: rgba(142,205,245,0.08); color: var(--col-view); }
+.view-btn.active {
+  background: rgba(142,205,245,0.16);
+  border-color: var(--col-view); color: var(--col-view);
+}
+.view-btn:disabled { opacity: 0.30; cursor: not-allowed; }
+.view-btn:disabled:hover { background: rgba(255,255,255,0.03); color: var(--text-dim); }
+
+/* Display：一般 toggle 按鈕群 */
+.disp-group { display: flex; gap: 5px; }
+.disp-btn {
+  flex: 1;
+  min-height: clamp(46px, 5.5vh, 60px);
+  background: rgba(255,255,255,0.03);
+  border: 1px solid var(--border); border-radius: 5px;
+  color: var(--text-dim);
+  font-size: var(--fs-small); font-family: inherit; font-weight: 600;
+  cursor: pointer; text-align: center; line-height: 1.35;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.disp-btn:hover { background: rgba(189,147,249,0.08); color: var(--col-display); }
+
+/* Z 倍率 */
+.z-btn.active[data-z="1"] { background:rgba(255,255,255,0.08);  border-color:rgba(200,220,255,0.5); color:var(--text); }
+.z-btn.active[data-z="3"] { background:rgba(142,205,245,0.14);  border-color:var(--col-view);       color:var(--col-view); }
+.z-btn.active[data-z="6"] { background:rgba(189,147,249,0.14);  border-color:var(--col-display);    color:var(--col-display); }
+
+/* 水面 */
+.water-btn.active[data-water="transparent"] { background:rgba(142,205,245,0.14); border-color:var(--col-view);    color:var(--col-view); }
+.water-btn.active[data-water="blue"]        { background:rgba(78,154,241,0.14);  border-color:#4e9af1;            color:#4e9af1; }
+/* [DEBUG_MODE2_START] */
+.water-btn.active[data-water="debug_displacement"] { background:rgba(255,80,80,0.14); border-color:#ff6060; color:#ff9090; }
+/* [DEBUG_MODE2_END] */
+
+/* 光源 */
+.light-btn.active[data-mode="point"] { background:rgba(255,209,102,0.14); border-color:var(--col-exp);  color:var(--col-exp); }
+.light-btn.active[data-mode="area"]  { background:rgba(142,205,245,0.14); border-color:var(--col-view); color:var(--col-view); }
+
+/* 雙點波源設定 */
+.phase-btn.active[data-phase="sync"] { background:rgba(6,214,160,0.14);  border-color:var(--col-source); color:var(--col-source); }
+.phase-btn.active[data-phase="anti"] { background:rgba(255,126,179,0.14); border-color:#ff7eb3;           color:#ff7eb3; }
+
+/* 通用小按鈕群 */
+.btn-group { display: flex; gap: 5px; }
+.toggle-btn {
+  flex: 1;
+  min-height: clamp(44px, 5vh, 58px);
+  background: rgba(255,255,255,0.04);
+  border: 1px solid var(--border); border-radius: 5px;
+  color: var(--text-dim);
+  font-size: var(--fs-small); font-family: inherit; font-weight: 600;
+  cursor: pointer; text-align: center; line-height: 1.35;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.toggle-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+
+/* Slider */
+.ctrl { display: flex; flex-direction: column; gap: 3px; }
+.ctrl-row { display: flex; justify-content: space-between; font-size: var(--fs-small); }
+.ctrl-row .name { color: var(--text-dim); }
+.ctrl-row .val  { font-family: "SF Mono", Menlo, monospace; font-weight: 600; }
+.val-f { color: var(--col-freq); }
+.val-v { color: var(--col-speed); }
+input[type="range"] {
+  /* 這輪對話：放大尺寸方便電子白板手指觸控操作，原本是 6px 軌道/
+     20px 拉柄，滑鼠用還好，手指在大螢幕上不好精準抓到。先放大一輪，
+     實際上白板測過覺得還要再調再說。 */
+  width: 100%; height: 14px; appearance: none; -webkit-appearance: none; -moz-appearance: none;
+  background: rgba(255,255,255,0.10); border-radius: 7px; cursor: pointer;
+  margin: 10px 0; /* 拉柄本身會超出軌道高度，上下留白避免跟相鄰拉桿的觸控範圍打架 */
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 34px; height: 34px;
+  border-radius: 50%; background: #7ab4cc; border: 3px solid var(--bg);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 34px; height: 34px; border-radius: 50%;
+  background: #7ab4cc; border: 3px solid var(--bg); cursor: pointer;
+}
+input[type="range"]::-moz-range-track {
+  height: 14px; border-radius: 7px; background: rgba(255,255,255,0.10);
+}
+#c-f::-webkit-slider-thumb { background: var(--col-freq); }
+#c-v::-webkit-slider-thumb { background: var(--col-speed); }
+#c-f::-moz-range-thumb { background: var(--col-freq); }
+#c-v::-moz-range-thumb { background: var(--col-speed); }
+
+/* λ 顯示 */
+.lambda-row {
+  display: flex; justify-content: space-between;
+  font-size: var(--fs-mini);
+  border-top: 1px solid var(--border); padding-top: 4px; margin-top: 2px;
+}
+.lambda-row .name { color: var(--text-dim); }
+.lambda-row .val  { font-family: "SF Mono", Menlo, monospace; font-weight: 700; color: var(--col-lambda); }
+
+/* 提示文字 */
+#preset-hint { font-size: var(--fs-mini); color: #88aabb; line-height: 1.55; }
+
+/* Z 描述 */
+#z-current-desc { font-size: var(--fs-mini); color: var(--text-dim); }
+#z-current-desc strong { color: var(--text); }
+
+/* 垂直放大警告 */
+#scale-badge {
+  position: fixed; bottom: 14px;
+  left: calc(var(--left-w) + (100vw - var(--left-w) - var(--right-w)) / 2);
+  transform: translateX(-50%);
+  background: rgba(189,147,249,0.10); border: 1px solid rgba(189,147,249,0.30);
+  color: rgba(200,170,255,0.88); padding: 4px 18px; border-radius: 18px;
+  font-size: var(--fs-mini); font-family: "SF Mono", Menlo, monospace;
+  backdrop-filter: blur(6px); pointer-events: none; white-space: nowrap;
+}
+
+
+
+/* 浮動按鈕（教學視角 / 俯視鎖定）*/
+.float-btn {
+  position: fixed; top: 12px;
+  padding: 8px 22px; border-radius: 22px;
+  font-size: var(--fs-body); font-family: inherit; font-weight: 600;
+  cursor: pointer; backdrop-filter: blur(8px);
+  white-space: nowrap; z-index: 20;
+  transition: background 0.15s, border-color 0.15s;
+  pointer-events: auto;
+}
+#teach-view-btn {
+  left: 50%; transform: translateX(-50%);
+  background: rgba(6,180,140,0.10);
+  border: 1px solid rgba(6,214,160,0.50);
+  color: rgba(6,214,160,0.92);
+}
+#teach-view-btn.active { background:rgba(6,214,160,0.22); border-color:rgba(6,214,160,0.90); color:#fff; }
+#top-view-btn {
+  left: calc(50% + 140px);
+  background: rgba(100,160,240,0.10);
+  border: 1px solid rgba(142,205,245,0.50);
+  color: rgba(142,205,245,0.92);
+}
+#top-view-btn.active { background:rgba(142,205,245,0.22); border-color:rgba(142,205,245,0.90); color:#fff; }
+</style>
+</head>
+<body>
+
+<canvas id="three-canvas"></canvas>
+<canvas id="top-teach-canvas" hidden></canvas>
+
+<!-- 五個教學模式：取代原本自由/反射/折射/狹縫的教學情境分頁，切換時
+     直接載入該模式的 Teaching Preset（見 main.js setTeachingMode()）。 -->
+<div id="mode-tab-bar">
+  <button class="mode-tab active" data-mode="basic">基礎</button>
+  <button class="mode-tab" data-mode="reflection">反射</button>
+  <button class="mode-tab" data-mode="refraction">折射</button>
+  <button class="mode-tab" data-mode="interference">干涉</button>
+  <button class="mode-tab" data-mode="diffraction">繞射</button>
+</div>
+
+<!-- 水槽區浮動播放／重設，左右各一組，方便電子白板兩側操作 -->
+<div class="tank-transport" id="tank-transport-left">
+  <button class="transport-btn playpause" id="btn-playpause-left">⏸</button>
+  <button class="transport-btn reset" id="btn-reset-left">⟲</button>
+</div>
+<div class="tank-transport" id="tank-transport-right">
+  <button class="transport-btn playpause" id="btn-playpause-right">⏸</button>
+  <button class="transport-btn reset" id="btn-reset-right">⟲</button>
+</div>
+
+<!-- 俯視教學視角浮動控制列：只在教學視角啟用時顯示，見 main.js
+     _enterTopTeachView()/_exitTopTeachView() -->
+<div id="top-teach-floating-controls" hidden>
+  <button class="teach-float-btn" id="btn-top-teach-rotate-left">↺ 左旋 90°</button>
+  <button class="teach-float-btn" id="btn-top-teach-rotate-right">↻ 右旋 90°</button>
+  <button class="teach-float-btn" id="btn-top-teach-invert">🎨 反色<br><span style="font-size:0.8em;font-weight:400" id="v-top-teach-color">黑底白線</span></button>
+  <button class="teach-float-btn active" id="btn-top-teach-dualcolor">🌈 套色標示<br><span style="font-size:0.8em;font-weight:400" id="v-top-teach-dualcolor">開啟</span></button>
+  <!-- 這輪對話新增：波谷虛線顯示/隱藏，只有干涉情境（double）才會出現，
+       跟「顯示反射分量」按鈕同樣的條件式顯示模式，見 main.js
+       _updateTopTeachUI() 裡對 _topTeachSceneMode()==='double' 的判斷。 -->
+  <button class="teach-float-btn active" id="btn-top-teach-trough" hidden>〰 波谷虛線<br><span style="font-size:0.8em;font-weight:400" id="v-top-teach-trough">開啟</span></button>
+  <button class="teach-float-btn" id="btn-top-teach-refr-reflection" hidden>↩ 顯示反射分量<br><span style="font-size:0.8em;font-weight:400" id="v-top-teach-refr-reflection">關閉</span></button>
+</div>
+
+<!-- 浮動按鈕 -->
+<button id="teach-view-btn" class="float-btn" hidden>◈ 教學視角</button>
+<button id="top-view-btn"   class="float-btn" hidden>⊙ 俯視鎖定 ✓</button>
+
+<!-- 垂直放大警告 -->
+<div id="scale-badge" hidden></div>
+
+<!-- ════════════════════════════════════════════════════
+     左側面板：常用控制 + 可展開的參數
+     ════════════════════════════════════════════════════ -->
+<div id="left-panel">
+
+  <!-- 標題 -->
+  <div style="padding-bottom:5px; border-bottom:1px solid var(--border);">
+    <div style="font-size:var(--fs-body); font-weight:700;">水波槽模擬器</div>
+    <div style="font-size:var(--fs-mini); color:var(--text-dim);">高中物理數位教學工具</div>
+  </div>
+
+  <!-- 播放控制已搬到水槽區浮動按鈕（見 #tank-transport-left/right），
+       這裡不再放，電子白板兩側都能操作。 -->
+  <div style="border-top:1px solid var(--border); padding-top:6px; margin-top:2px;">
+    <div style="font-size:var(--fs-mini); font-weight:700; color:var(--col-display);
+                text-transform:uppercase; letter-spacing:0.08em; margin-bottom:5px;">
+      顯示
+    </div>
+
+    <!-- Z 倍率 -->
+    <div class="disp-group" style="margin-bottom:5px;">
+      <button class="disp-btn z-btn" data-z="1">1×<br><span style="font-size:0.82em;font-weight:400">真實</span></button>
+      <button class="disp-btn z-btn" data-z="3">3×<br><span style="font-size:0.82em;font-weight:400">輕度</span></button>
+      <button class="disp-btn z-btn" data-z="6">6×<br><span style="font-size:0.82em;font-weight:400">明顯</span></button>
+    </div>
+
+    <!-- 投影面開關（預設關閉） -->
+    <button class="disp-btn" id="btn-projection-toggle" style="width:100%; margin-bottom:5px; border-color:rgba(255,209,102,0.35); color:rgba(255,209,102,0.85);">
+      ▦ 投影面<br><span style="font-size:0.82em;font-weight:400">已關閉（點擊開啟）</span>
+    </button>
+
+    <!-- 投影灰階校調：這輪對話定案，數值鎖定（波谷3%/平衡18%/波峰35%/
+         灰色比例5%/忽略小振幅0%），對老師來說是不需要的東西，整塊隱藏。
+         底下的拉桿元素跟 main.js 的 bindSlider() 綁定都還留著沒刪，
+         只是用 display:none 藏起來——這樣目前寫死的 value="..." 屬性
+         繼續就是實際套用的鎖定值，不用另外在 JS 端寫死一次，也不用
+         擔心 bindSlider() 找不到元素而出錯。 -->
+    <div style="display:none; padding:6px 4px; margin-bottom:5px; border:1px dashed rgba(255,209,102,0.30); border-radius:5px;">
+      <div style="font-size:var(--fs-mini); color:rgba(255,209,102,0.75); margin-bottom:4px;">投影灰階校調（暫時）</div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">波谷亮度</span>
+          <span class="val" id="v-proj-trough">3%</span>
+        </div>
+        <input type="range" id="c-proj-trough" min="0" max="100" step="1" value="3" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">平衡亮度</span>
+          <span class="val" id="v-proj-rest">18%</span>
+        </div>
+        <input type="range" id="c-proj-rest" min="0" max="100" step="1" value="18" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">波峰亮度</span>
+          <span class="val" id="v-proj-peak">35%</span>
+        </div>
+        <input type="range" id="c-proj-peak" min="0" max="100" step="1" value="35" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">灰色比例</span>
+          <span class="val" id="v-proj-band">5%</span>
+        </div>
+        <input type="range" id="c-proj-band" min="0" max="100" step="1" value="5" />
+        <div style="font-size:0.78em; opacity:0.65; margin-top:2px;">
+          數值越大，過渡帶越寬（也能濾掉振幅趨近 0 的微小數值殘留）
+        </div>
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">忽略小振幅</span>
+          <span class="val" id="v-proj-deadzone">0%</span>
+        </div>
+        <input type="range" id="c-proj-deadzone" min="0" max="100" step="1" value="0" />
+        <div style="font-size:0.78em; opacity:0.65; margin-top:2px;">
+          低於這個門檻附近會被柔和抑制（平滑過渡，不是硬切斷），跟上面的
+          「灰色比例」不一樣——這個是降低渲染敏感度用的
+        </div>
+      </div>
+    </div>
+
+    <!-- 水面（基礎模式可切換，其他模式固定藍色、這組按鈕整個隱藏） -->
+    <div class="disp-group" style="margin-bottom:5px;" id="water-mode-group">
+      <button class="disp-btn water-btn" data-water="transparent">透明<br><span style="font-size:0.82em;font-weight:400">見底板</span></button>
+      <button class="disp-btn water-btn" data-water="blue">藍色<br><span style="font-size:0.82em;font-weight:400">水感強</span></button>
+      <!-- [DEBUG_MODE2_START] -->
+      <button class="disp-btn water-btn" data-water="debug_displacement" style="border-color:rgba(255,80,80,0.35);color:rgba(255,130,130,0.70)">±色<br><span style="font-size:0.82em;font-weight:400">Debug</span></button>
+      <!-- [DEBUG_MODE2_END] -->
+    </div>
+
+    <!-- 光源（基礎模式可切換，其他模式固定面光源、這組按鈕整個隱藏） -->
+    <div class="disp-group" id="light-mode-group">
+      <button class="disp-btn light-btn" data-mode="point">● 點光源<br><span style="font-size:0.82em;font-weight:400">集中</span></button>
+      <button class="disp-btn light-btn" data-mode="area">■ 面光源<br><span style="font-size:0.82em;font-weight:400">平行</span></button>
+    </div>
+
+    <div id="z-current-desc" style="font-size:var(--fs-mini);color:var(--text-dim);margin-top:4px;"></div>
+  </div>
+
+  <!-- 進階設定（收合）-->
+  <button id="param-toggle">進階設定 ▾</button>
+  <div id="param-panel" hidden>
+    <div class="ctrl">
+      <div class="ctrl-row">
+        <span class="name">頻率 <i>f</i></span>
+        <span class="val val-f" id="v-f">1.5 Hz</span>
+      </div>
+      <input type="range" id="c-f" min="1.5" max="15" step="0.5" value="1.5" />
+    </div>
+    <div class="ctrl">
+      <div class="ctrl-row">
+        <span class="name">波速 <i>v</i></span>
+        <span class="val val-v" id="v-v">0.075 m/s</span>
+      </div>
+      <input type="range" id="c-v" min="0.050" max="0.100" step="0.005" value="0.075" />
+    </div>
+    <div class="ctrl">
+      <div class="ctrl-row">
+        <span class="name">阻尼</span>
+        <span class="val" id="v-d">0.30</span>
+      </div>
+      <input type="range" id="c-d" min="0" max="1.5" step="0.05" value="0.3" />
+    </div>
+    <div class="lambda-row">
+      <span class="name">λ = v / f</span>
+      <span class="val" id="p-l">--</span>
+    </div>
+    <div class="ctrl" style="padding-top:6px; border-top:1px solid var(--border);">
+      <div class="ctrl-row">
+        <span class="name">吸收邊界</span>
+        <span class="val" id="v-bw">0.080 m</span>
+      </div>
+      <input type="range" id="c-bw" min="0.01" max="0.12" step="0.005" value="0.08" />
+    </div>
+
+    <!-- 線波源長度／位移：基礎/干涉/繞射（線波源相關情境）常用不到，收進進階設定 -->
+    <div id="adv-line-ctrl" hidden style="padding-top:6px; border-top:1px solid var(--border);">
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">造波板長度</span>
+          <span class="val" id="v-line-length">0.49 m</span>
+        </div>
+        <input type="range" id="c-line-length" min="0.10" max="0.49" step="0.01" value="0.49" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">左右位移</span>
+          <span class="val" id="v-line-offset">0.00 m</span>
+        </div>
+        <input type="range" id="c-line-offset" min="-0.08" max="0.08" step="0.01" value="0" />
+      </div>
+    </div>
+
+    <!-- 反射板位置：角度留在主控制區，位置收進進階設定 -->
+    <div id="adv-refl-pos" hidden style="padding-top:6px; border-top:1px solid var(--border);">
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">反射板位置</span>
+          <span class="val" id="v-refl-posy">正中央</span>
+        </div>
+        <input type="range" id="c-refl-posy" min="-0.12" max="0.12" step="0.005" value="0" />
+        <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+          往下（靠近老師／鏡頭前方）為正值，往上（靠近造波器）為負值
+        </div>
+      </div>
+    </div>
+
+    <!-- 折射分界線位置：角度/波速倍率留在主控制區，位置收進進階設定 -->
+    <div id="adv-refr-pos" hidden style="padding-top:6px; border-top:1px solid var(--border);">
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">分界線位置</span>
+          <span class="val" id="v-refr-posy">0.00 m</span>
+        </div>
+        <input type="range" id="c-refr-posy" min="-0.12" max="0.12" step="0.005" value="0" />
+      </div>
+    </div>
+
+    <!-- 脈衝細節（週期數）：連續/脈衝切換按鈕留在主控制區，細部數值
+         收進進階設定。fdtd-164：拿掉「靜默間隔」滑桿——脈衝模式改成
+         單次觸發（點一次「⚡ 點發」燒一次 burst，不會自動重複），
+         pulseGap 已經不影響任何計算，繼續放一個沒有作用的滑桿在畫面
+         上只會讓老師誤會，直接拿掉，不要留著假裝還有用。
+         `c-pulse-gap`/`v-pulse-gap` 這兩個 id 沒有刪掉（怕還有舊的
+         book-mark 之類的參照），只是這個區塊不再顯示。 -->
+    <div id="adv-pulse-ctrl" hidden style="padding-top:6px; border-top:1px solid var(--border);">
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">每次發射週期數</span>
+          <span class="val" id="v-pulse-count">3</span>
+        </div>
+        <input type="range" id="c-pulse-count" min="1" max="10" step="1" value="3" />
+      </div>
+    </div>
+  </div>
+
+  <!-- 全螢幕（置底）-->
+  <button class="ctrl-btn" id="btn-fullscreen"
+    style="margin-top:auto; min-height:clamp(36px,4vh,44px);
+           font-size:var(--fs-small); opacity:0.55;">
+    ⛶ 全螢幕
+  </button>
+
+</div><!-- /left-panel -->
+
+
+<!-- ════════════════════════════════════════════════════
+     右側面板：Source / Experiment / View / Display
+     ════════════════════════════════════════════════════ -->
+<div id="right-panel">
+
+  <!-- 標題 -->
+  <div style="padding-bottom:5px; border-bottom:1px solid var(--border);">
+    <div class="panel-title">水波槽模擬器</div>
+    <div class="panel-sub">高中物理數位教學工具</div>
+  </div>
+
+  <!-- ① SOURCE ──────────────────────────────────────── -->
+  <div class="sec-source">
+    <div class="sec-header"><span class="sec-dot"></span>波源</div>
+
+    <div class="tab-group">
+      <button class="tab-btn source-tab active" data-source="point">
+        ●<br><span style="font-size:0.82em;font-weight:400">點波源</span>
+      </button>
+      <button class="tab-btn source-tab" data-source="double">
+        ●●<br><span style="font-size:0.82em;font-weight:400">雙點</span>
+      </button>
+      <button class="tab-btn source-tab" data-source="line">
+        ▬<br><span style="font-size:0.82em;font-weight:400">線波源</span>
+      </button>
+    </div>
+
+    <!-- 雙點波源設定 -->
+    <div id="phase-ctrl" hidden>
+      <div class="btn-group" style="margin-bottom:5px;">
+        <button class="toggle-btn phase-btn active" data-phase="sync">
+          同相<br><span style="font-size:0.82em;font-weight:400">建設干涉</span>
+        </button>
+        <button class="toggle-btn phase-btn" data-phase="anti">
+          反相<br><span style="font-size:0.82em;font-weight:400">相消干涉</span>
+        </button>
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-row">
+          <span class="name">間距 <i>d</i></span>
+          <span class="val" id="v-sep">75.4 mm</span>
+        </div>
+        <input type="range" id="c-sep" min="4" max="25" step="1" value="14" />
+      </div>
+      <div style="font-size:var(--fs-mini);color:var(--text-dim);margin-top:2px;">
+        d ≈ <span id="sep-lambda-ratio">3.14</span> λ
+      </div>
+    </div>
+
+    <!-- 線波源設定：長度／位移已搬到左側「進階設定」（見 #adv-line-ctrl） -->
+
+
+    <div id="preset-hint"></div>
+
+    <!-- 波源時間模式：連續 / 脈衝（基礎模式固定連續、整組隱藏） -->
+    <div id="source-mode-section" style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+      <div class="btn-group" style="margin-bottom:5px;">
+        <button class="toggle-btn source-mode-btn active" data-mode="continuous">
+          連續<br><span style="font-size:0.82em;font-weight:400">持續振盪</span>
+        </button>
+        <button class="toggle-btn source-mode-btn" data-mode="pulse">
+          脈衝<br><span style="font-size:0.82em;font-weight:400">單次/多次</span>
+        </button>
+      </div>
+
+      <!-- fdtd-162：連續模式專用，隨時停止/恢復波源本身（不重置場，
+           已經在槽裡的波繼續傳播/反射/衰減），跟水槽區「播放/暫停」
+           （整個模擬時間凍結）不一樣。 -->
+      <button class="ctrl-btn" id="btn-source-toggle" style="width:100%; margin-top:4px;">
+        ⏸ 停止波源
+      </button>
+
+      <!-- fdtd-162：脈衝模式專用，點一下立刻觸發新的一次 burst。
+           fdtd-164：脈衝模式改成單次觸發後，這顆按鈕是脈衝模式下
+           唯一會產生新波前的方式（不會自動重複，不用等什麼倒數）。 -->
+      <button class="ctrl-btn" id="btn-pulse-fire" hidden style="width:100%; margin-top:4px;">
+        ⚡ 點發
+      </button>
+      <!-- 脈衝細節（週期數）搬到左側「進階設定」，見 #adv-pulse-ctrl -->
+    </div>
+  </div>
+
+  <!-- ② EXPERIMENT ──────────────────────────────────── -->
+  <div class="sec-exp">
+    <div class="sec-header"><span class="sec-dot"></span>情境參數</div>
+    <!-- 分頁按鈕已搬到畫面最上方的教學模式 Tab（#mode-tab-bar），
+         這裡只保留該模式的專屬參數控制（角度／波速倍率等）。 -->
+
+    <!-- 反射角度控制：只有選到「反射」分頁才顯示 -->
+    <div class="ctrl" id="reflection-ctrl" hidden style="margin-top:8px;">
+      <div class="ctrl-row">
+        <span class="name">反射角度 <i>θ</i></span>
+        <span class="val" id="v-refl-angle">45°</span>
+      </div>
+      <input type="range" id="c-refl-angle" min="0" max="90" step="1" value="45" />
+      <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+        磁吸角度：0° / 30° / 37° / 45° / 53° / 60°（±2°）
+      </div>
+      <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+        位置調整在左側「進階設定」裡。
+      </div>
+      <div style="font-size:0.78em; opacity:0.65; margin-top:2px;" id="refl-double-warning" hidden>
+        雙點波源本 Sprint 暫不支援反射，已自動停用。
+      </div>
+    </div>
+
+    <!-- 折射（波速區）控制：只有選到「折射」分頁才顯示 -->
+    <div class="ctrl" id="refraction-ctrl" hidden style="margin-top:8px;">
+      <div class="ctrl-row">
+        <span class="name">分界線角度 <i>θ</i></span>
+        <span class="val" id="v-refr-angle">0°</span>
+      </div>
+      <input type="range" id="c-refr-angle" min="0" max="90" step="1" value="0" />
+      <div class="ctrl-row" style="margin-top:8px;">
+        <span class="name">波速倍率</span>
+        <span class="val" id="v-refr-ratio">0.6（淺水區）</span>
+      </div>
+      <input type="range" id="c-refr-ratio" min="0.4" max="1.6" step="0.05" value="0.6" />
+      <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+        倍率 &lt; 1：淺水區（波速變慢）　倍率 = 1：無變化　倍率 &gt; 1：深水區（波速變快）
+      </div>
+      <button class="tab-btn active" id="btn-refr-guideline-toggle" style="margin-top:8px; width:100%;">
+        分界線：顯示中
+      </button>
+      <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+        位置調整在左側「進階設定」裡。
+      </div>
+      <div style="font-size:0.78em; opacity:0.65; margin-top:2px;" id="refr-double-warning" hidden>
+        雙點波源本 Sprint 暫不支援折射，已自動停用。
+      </div>
+    </div>
+
+    <!-- 障礙物／單狹縫控制：只有選到「狹縫」分頁才顯示 -->
+    <div class="ctrl" id="slit-ctrl" hidden style="margin-top:8px;">
+      <div class="btn-group" style="margin-bottom:5px;">
+        <button class="toggle-btn slit-mode-btn" data-mode="obstacle">
+          障礙物<br><span style="font-size:0.82em;font-weight:400">有限寬度擋板</span>
+        </button>
+        <button class="toggle-btn slit-mode-btn active" data-mode="slit">
+          單狹縫<br><span style="font-size:0.82em;font-weight:400">中間開口</span>
+        </button>
+      </div>
+      <div style="font-size:0.78em; opacity:0.65; margin-bottom:4px;">
+        擋板固定在水槽正中央，不可調整位置
+      </div>
+      <div class="ctrl-row">
+        <span class="name" id="lbl-slit-width">狹縫寬度</span>
+        <span class="val" id="v-slit-width">0.04 m</span>
+      </div>
+      <input type="range" id="c-slit-width" min="0.01" max="0.25" step="0.005" value="0.04" />
+      <div style="font-size:0.78em; opacity:0.65; margin-top:2px;" id="slit-double-warning" hidden>
+        雙點波源本 Sprint 暫不支援障礙物／狹縫，已自動停用。
+      </div>
+    </div>
+  </div>
+
+  <!-- ③ VIEW ────────────────────────────────────────── -->
+  <div class="sec-view">
+    <div class="sec-header"><span class="sec-dot"></span>視角</div>
+    <div class="view-group">
+      <button class="view-btn" id="btn-view-perspective">
+        立體<br><span style="font-size:0.82em;font-weight:400">自由旋轉</span>
+      </button>
+      <button class="view-btn" id="btn-view-top">
+        俯視<br><span style="font-size:0.82em;font-weight:400">正上方</span>
+      </button>
+      <button class="view-btn" id="btn-view-side">
+        側視<br><span style="font-size:0.82em;font-weight:400">教學切面</span>
+      </button>
+      <button class="view-btn" id="btn-view-projection">
+        投影視角<br><span style="font-size:0.82em;font-weight:400">直視螢幕</span>
+      </button>
+      <!-- 這輪對話：反射/折射/干涉/繞射改成扁平化視角清單，不再需要
+           「先進俯視/側視、再從子按鈕多按一次」的兩步驟。這兩顆是新
+           增的扁平化按鈕，一次點擊直接進入對應的教學狀態——基礎模式
+           維持原本的兩步驟（立體/俯視/側視 + 下面的子按鈕列），這兩顆
+           在基礎模式底下不會顯示。 -->
+      <button class="view-btn" id="btn-view-sideteach-flat" hidden>
+        ◈ 教學側視<br><span style="font-size:0.82em;font-weight:400">從波源方向看</span>
+      </button>
+      <button class="view-btn" id="btn-view-topteach-flat" hidden>
+        📐 教學視角<br><span style="font-size:0.82em;font-weight:400">完美線圖</span>
+      </button>
+    </div>
+
+    <!-- 子按鈕列：固定佔一排高度 -->
+    <div style="min-height:var(--btn-h); margin-top:5px;">
+
+      <!-- 側視子按鈕：磁吸完成後出現 -->
+      <div class="view-group" id="side-sub-btns" hidden>
+        <button class="view-btn" id="btn-teach-view-panel">
+          ◈ 教學視角<br><span style="font-size:0.82em;font-weight:400">切面顯示</span>
+        </button>
+        <button class="view-btn" id="btn-side-flip">
+          ↺ 翻轉<br><span style="font-size:0.82em;font-weight:400">對面視角</span>
+        </button>
+        <button class="view-btn" id="btn-line-surface-toggle" hidden>
+          〰 表面<br><span style="font-size:0.82em;font-weight:400">顯示／隱藏</span>
+        </button>
+      </div>
+
+      <!-- 俯視子按鈕：磁吸完成後出現 -->
+      <div class="view-group" id="top-sub-btns" hidden>
+        <button class="view-btn" id="btn-top-lock">
+          🔒 俯視鎖定<br><span style="font-size:0.82em;font-weight:400">僅縮放</span>
+        </button>
+        <button class="view-btn" id="btn-top-teach-view">
+          📐 教學視角<br><span style="font-size:0.82em;font-weight:400">完美線圖</span>
+        </button>
+      </div>
+
+    </div>
+  </div>
+
+</div><!-- /right-panel -->
+
+<!-- Stats HUD -->
+<div id="stats-hud">
+  <div class="hud-row"><span class="hud-label">FPS</span><span class="hud-value" id="s-fps">--</span></div>
+  <div class="hud-row"><span class="hud-label">CPU</span><span class="hud-value" id="s-cpu">--</span></div>
+  <div class="hud-row"><span class="hud-label">Sim</span><span class="hud-value" id="s-time">--</span></div>
+  <!-- fdtd-149 debug：只在 ?lineSourceMode=velocity 或 Line Source + 反射板
+       同時啟用時才會被 main.js 填字／顯示，平常是空的，不算教師 UI。 -->
+  <div class="hud-row" id="s-linesrc-row" style="display:none"><span class="hud-label">LineSrc</span><span class="hud-value" id="s-linesrc">--</span></div>
+</div>
+
+
+
+<script type="module" src="./main.js"></script>
+</body>
+</html>

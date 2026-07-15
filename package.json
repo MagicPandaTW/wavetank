@@ -1,0 +1,10 @@
+{
+  "name": "digital-wave-tank-teaching-ui",
+  "version": "165.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node serve.js"
+  },
+  "description": "高中物理數位水波槽教學工具"
+}
