@@ -209,6 +209,25 @@ const SAFETY_DAMPING_PER_SUBSTEP = 0.999998;
 const LINE_SOURCE_INJECTION_MODE = 'hard';
 
 /**
+ * 'analytic' 模式（2026-11-07，解決「線波源平面波靠兩側被側邊吸收帶拉彎、
+ * 看起來像邊緣反射干擾」）：入射平面波不再用網格硬源打出來，而是整個
+ * sim 網格每一點都用解析式 u_inc(y, t) = A·g(t − (y − y₀)/c) 直接給值
+ * （Total-field / Scattered-field 的想法）。FDTD 只算「散射場」u_s＝
+ * 反射板、分界線、狹縫、障礙物造成的部分：
+ *   - 無阻尼、無障礙的區域：u_s 的方程跟原本一模一樣，入射波根本不進
+ *     迴圈（所以沒有障礙物時 u_s ≡ 0，畫面就是完美平面波）。
+ *   - 障礙物格（Dirichlet，總場 u = 0）：u_s = −u_inc。
+ *   - 折射區（波速 c ≠ c₀）：多一項 (c² − c₀²)·∇²u_inc 當 forcing。
+ *   - 四邊的吸收帶只吸散射場，入射波在側邊完全不受影響，波前不會被拉彎。
+ * 畫面（heights）＝裁切出來的 u_s ＋ 可視列的 u_inc。
+ * 解析波用的是這個差分格式自己的數值相速度（見 _numericalPhaseSpeed()），
+ * 這樣連續波在均勻介質裡剛好是離散方程的精確解，障礙物邊界不會因為
+ * 相速度差一點點而多出假散射。
+ * 波源停止／恢復、脈衝「點發」都保留：停止後已經射出去的波照樣往前走
+ * （用發射時刻 t_e = t − (y − y₀)/c 判斷那一段有沒有在發射）。
+ */
+
+/**
  * soft / velocity 模式的振幅校正係數，由 experiments/calibrate-line-source.mjs
  * 對著「無反射板、連續波、遠場探針」跑二分搜尋校正，目標是讓穩態波峰
  * 振幅跟 hard source 的實際遠場振幅（不是 cfg.amplitude 本身，兩者不
@@ -309,6 +328,19 @@ export class FDTDWaveField {
     this._lineSourceInjectionMode = lineSourceInjectionMode;
     this._lineSourceGain = { ...LINE_SOURCE_GAIN, ...lineSourceGain };
     this._lineSourceRowReach = lineSourceRowReach;
+
+    // ---- 'analytic' 平面波模式的狀態（見檔案開頭說明）----
+    this._incActive = false;                 // 這個 substep 要不要把入射波算進迴圈
+    this._incNow = new Float32Array(this.simGridSizeY);   // u_inc(y_j, t)
+    this._incNext = new Float32Array(this.simGridSizeY);  // u_inc(y_j, t+dt)：障礙物格用
+    this._incPrev = new Float32Array(this.simGridSizeY);  // u_inc(y_j, t−dt)：背景場 forcing 用
+    // 折射區的「背景場」（透射波／WKB），見 _buildBackgroundTables()；_fNow 是每格的 forcing
+    this._bg = null; this._bgDirty = true;
+    this._fNow = new Float32Array(this.simGridSizeX * this.simGridSizeY);
+    this._lapInc = new Float32Array(this.simGridSizeY);   // 入射波的離散 ∇²（只跟 y 有關）
+    this._emitIntervals = null;              // 連續模式：[{on, off}] 發射時段（停止／恢復用）
+    this._emitOn = null;                     // 上一個 substep 看到的 enabled 狀態
+    this._pulseStarts = null;                // 脈衝模式：每次「點發」的起始時刻
 
     // fdtd-150：Reflection 邊界條件模式，見檔案開頭「Neumann Ghost
     // Reflection」說明。ghost cell 資料在 setPlaneReflector() 時預先算好，
@@ -435,14 +467,20 @@ export class FDTDWaveField {
       }
     }
     this._buildSourceKernel();
+    // analytic 平面波的「板子背面吸收」跟板子位置綁在一起，波源換了就重建阻尼表
+    this._bgDirty = true;
+    const wasBack = this._dampingHasBack, isBack = !!(this.sourceConfig && this.sourceConfig.type === 'line' && this._lineSourceInjectionMode === 'analytic');
+    if (isBack || wasBack) { this._dampingHasBack = isBack; if (this._dampingMap) this._buildDampingMap(); }
   }
 
   setFrequency(v) {
     if (this.sourceConfig) this.sourceConfig.frequency = v;
+    this._bgDirty = true;
   }
 
   setAmplitude(v) {
     if (this.sourceConfig) this.sourceConfig.amplitude = v;
+    this._bgDirty = true;
   }
 
   setWaveSpeed(v) {
@@ -1003,14 +1041,23 @@ export class FDTDWaveField {
    * speedRatio 只有一個參數控制淺水/深水兩種情境，_stepFDTD() 完全不知道
    * 「這是淺水還是深水」，只認得每個格點該用哪個 alpha——不寫兩套程式。
    */
-  setRefractionZone({ enabled = false, angleDeg = 0, anchorY = 0, speedRatio = 0.6 } = {}) {
+  /**
+   * profile（2026-11-08 老師：折射要能做「漸淺」）：
+   *   'step'  ：分界線後面整片都是 speedRatio（原本的行為）。
+   *   'beach' ：從分界線開始、往法向量方向 rampWidth 公尺內，水深線性變淺
+   *             → 波速照淺水波 c ∝ √h 遞減到 speedRatio（岸邊最淺處），再過去
+   *             就是「海灘」：波速維持最淺值、而且加吸收帶把波吃掉（真海灘
+   *             會把波耗散，不會反射回來）。波前會一路轉到幾乎平行岸邊。
+   */
+  setRefractionZone({ enabled = false, angleDeg = 0, anchorY = 0, speedRatio = 0.6, profile = 'step', rampWidth = 0.12 } = {}) {
     if (!enabled) {
       this._refractionZone = null;
     } else {
       const safeSpeedRatio = this._clampSpeedRatioForCFL(speedRatio);
-      this._refractionZone = { angleDeg, anchorX: 0, anchorY, speedRatio: safeSpeedRatio };
+      this._refractionZone = { angleDeg, anchorX: 0, anchorY, speedRatio: safeSpeedRatio, profile: profile === 'beach' ? 'beach' : 'step', rampWidth: Math.max(0.01, rampWidth) };
     }
     this._buildCField();
+    if (this._dampingMap) this._buildDampingMap();   // 海灘吸收帶跟著重建
   }
 
   /**
@@ -1057,11 +1104,18 @@ export class FDTDWaveField {
     const cField = new Float32Array(Nx * Ny).fill(this.waveSpeed);
 
     if (this._refractionZone) {
-      const { angleDeg, anchorX, anchorY, speedRatio } = this._refractionZone;
+      const { angleDeg, anchorX, anchorY, speedRatio, profile = 'step', rampWidth = 0.12 } = this._refractionZone;
       const rad = (angleDeg * Math.PI) / 180;
       const normalX = -Math.sin(rad);
       const normalY = Math.cos(rad);
       const zoneC = this.waveSpeed * speedRatio;
+      const beach = profile === 'beach', rMin2 = speedRatio * speedRatio;
+      // 漸淺：c/c₀ = √(1 − (1 − r²)·s/W)（深度線性變淺、c ∝ √h），s 超過 W 之後維持最淺
+      const cAt = s => beach ? this.waveSpeed * Math.sqrt(1 - (1 - rMin2) * Math.min(1, s / rampWidth)) : zoneC;
+      // 岸線（s = W）的端點給 render 畫虛線用；階梯模式沒有岸線
+      this.refractionShoreEndpoints = beach
+        ? this._computePlaneReflectorEndpoints(angleDeg, anchorX + rampWidth * normalX, anchorY + rampWidth * normalY, this.domainWidth / 2, this.domainHeight / 2)
+        : null;
 
       // Render 端點：跟可視水槽邊界求交，只給畫面用（黃色分界線 +
       // 透明區域都讀這個，跟 Plane Reflection 的 planeReflectorEndpoints
@@ -1075,18 +1129,28 @@ export class FDTDWaveField {
       this.refractionZoneNormal = { x: normalX, y: normalY };
       this.refractionZoneAnchor = { x: anchorX, y: anchorY };
 
+      // 可視網格的「入射側」遮罩（不在折射區的那一側），給 analytic 模式
+      // 「不畫分界線的反射分量」用（見 _cropVisible()）
+      const srcSide = new Uint8Array(this.gridSizeX * this.gridSizeY);
       for (let j = 0; j < Ny; j++) {
         const y = -this.domainHeight / 2 + (j - this.visibleOffsetJ) * this.dy;
         for (let i = 0; i < Nx; i++) {
           const x = -this.domainWidth / 2 + (i - this.visibleOffsetI) * this.dx;
           const signedDistance = (x - anchorX) * normalX + (y - anchorY) * normalY;
-          if (signedDistance >= 0) cField[j * Nx + i] = zoneC;
+          if (signedDistance >= 0) cField[j * Nx + i] = cAt(signedDistance);
+          else {
+            const vi = i - this.visibleOffsetI, vj = j - this.visibleOffsetJ;
+            if (vi >= 0 && vj >= 0 && vi < this.gridSizeX && vj < this.gridSizeY) srcSide[vj * this.gridSizeX + vi] = 1;
+          }
         }
       }
+      this._zoneSourceSideVisible = srcSide;
     } else {
       this.refractionZoneEndpoints = null;
       this.refractionZoneNormal = null;
       this.refractionZoneAnchor = null;
+      this._zoneSourceSideVisible = null;
+      this.refractionShoreEndpoints = null;
     }
 
     this.cField = cField;
@@ -1096,6 +1160,7 @@ export class FDTDWaveField {
       alphaField[k] = c * c;
     }
     this._alphaField = alphaField;
+    this._bgDirty = true;   // 波速場變了，折射區背景場的表要重算
 
     this._buildFluxFaceCoefficients(cField);
   }
@@ -1200,6 +1265,38 @@ export class FDTDWaveField {
           this.domainWidth / 2, this.domainHeight / 2
         );
         this._rasterizeDiffractionDamping(map, feature);
+      }
+    }
+
+    // analytic 平面波：造波板背面（板子到真正邊界之間）整段加吸收，散射波
+    // （反射板、分界線打回來的）穿過板子後很快被吸掉，不會在板子後面繞來繞去，
+    // 也不會像硬源那樣整個反射回槽裡（老師 2026-11-08：波源背側要處理）。
+    // 漸淺（海灘）：岸線之後加吸收帶（真海灘把波耗散掉、不反射），離岸線 3 cm 內升到全強度
+    const rz = this._refractionZone;
+    if (rz && rz.profile === 'beach') {
+      const rad = (rz.angleDeg * Math.PI) / 180, nX = -Math.sin(rad), nY = Math.cos(rad), rampM = 0.03;
+      for (let j = 0; j < Ny; j++) {
+        const y = -this.domainHeight / 2 + (j - this.visibleOffsetJ) * this.dy;
+        for (let i = 0; i < Nx; i++) {
+          const x = -this.domainWidth / 2 + (i - this.visibleOffsetI) * this.dx;
+          const past = (x - rz.anchorX) * nX + (y - rz.anchorY) * nY - rz.rampWidth;   // 超過岸線多遠
+          if (past <= 0) continue;
+          const s = sigmaMax * Math.pow(Math.min(1, past / rampM), 2);
+          if (map[j * Nx + i] < s) map[j * Nx + i] = s;
+        }
+      }
+    }
+
+    const cfg = this.sourceConfig;
+    if (cfg && cfg.type === 'line' && this._lineSourceInjectionMode === 'analytic') {
+      const y0 = cfg.y || 0, dir = cfg.direction != null ? Math.sign(cfg.direction) || 1 : (y0 <= 0 ? 1 : -1);
+      const yBase = -this.domainHeight / 2 - this.visibleOffsetJ * this.dy, rampM = 0.03;   // 3 cm 內升到全強度
+      for (let j = 0; j < Ny; j++) {
+        const behind = dir * (y0 - (yBase + j * this.dy));        // 在板子背面多遠
+        if (behind <= 0) continue;
+        const s = sigmaMax * Math.pow(Math.min(1, behind / rampM), 2);
+        const row = j * Nx;
+        for (let i = 0; i < Nx; i++) if (map[row + i] < s) map[row + i] = s;
       }
     }
 
@@ -1543,6 +1640,10 @@ export class FDTDWaveField {
    */
   triggerPulse() {
     if (this.sourceConfig) this.sourceConfig.startTime = this.time;
+    // analytic 平面波：之前點發、還在槽裡走的脈衝要留著，所以是「加一個起始時刻」不是覆蓋
+    if (!this._pulseStarts) this._pulseStarts = [];
+    this._pulseStarts.push(this.time);
+    if (this._pulseStarts.length > 8) this._pulseStarts.shift();
   }
 
   /**
@@ -1575,7 +1676,13 @@ export class FDTDWaveField {
   setLineSourceInjectionMode(mode, gainOverride = null) {
     this._lineSourceInjectionMode = mode;
     if (gainOverride) this._lineSourceGain = { ...this._lineSourceGain, ...gainOverride };
+    this._dampingHasBack = !!(this.sourceConfig && this.sourceConfig.type === 'line' && mode === 'analytic');
+    if (this._dampingMap) this._buildDampingMap();   // analytic 的板子背面吸收要跟著開／關
+    this._bgDirty = true;
   }
+
+  /** 折射分頁：入射側只畫入射波、不畫分界線的反射分量（只影響畫面，物理照算）。只在 analytic 平面波模式有作用。 */
+  setHideSourceSideScatter(on) { this._hideSourceSideScatter = !!on; }
 
   /** 實驗性：切換 Line Source 垂直 kernel 半徑，見 _buildLineKernel()。 */
   setLineSourceRowReach(rowReach) {
@@ -1668,6 +1775,12 @@ export class FDTDWaveField {
    * 經過那裡時會被扭曲。
    */
   _injectSource(t) {
+    const cfgA = this.sourceConfig;
+    if (cfgA && cfgA.type === 'line' && this._lineSourceInjectionMode === 'analytic') {
+      this._prepareIncident(t);            // 解析平面波：不釘任何格點，只備好這個 substep 要用的入射列
+      return;
+    }
+    this._incActive = false;
     if (!this.sourceConfig || !this._sourceKernel || this._sourceKernel.length === 0) return;
 
     const cfg = this.sourceConfig;
@@ -1722,6 +1835,239 @@ export class FDTDWaveField {
         previous[idx] = previous[idx] * (1 - w) + targetPrev * w;
       }
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // 'analytic' 平面波（Total-field / Scattered-field），見檔案開頭說明
+  // ---------------------------------------------------------------------
+
+  /** 這個差分格式沿格線方向的數值相速度：sin(kΔx/2) = sin(ωΔt/2)/(cΔt/Δx)。 */
+  _numericalPhaseSpeed(omega, c) {
+    const r = (c * this.fixedDt) / this.dx;
+    const s = Math.sin(omega * this.fixedDt / 2) / r;
+    if (!(s > 0) || s >= 1) return c;
+    const k = (2 / this.dx) * Math.asin(s);
+    return omega / k;
+  }
+
+  /** 連續模式的發射時段：enabled 切換時記下 on/off 時刻（停止後已射出的波要繼續走）。 */
+  _syncEmitState(t) {
+    const cfg = this.sourceConfig, on = cfg.enabled !== false;
+    if (!this._emitIntervals) { this._emitIntervals = on ? [{ on: Math.max(cfg.startTime || 0, 0), off: null }] : []; this._emitOn = on; return; }
+    if (on !== this._emitOn) {
+      if (on) this._emitIntervals.push({ on: t, off: null });
+      else { const last = this._emitIntervals[this._emitIntervals.length - 1]; if (last && last.off === null) last.off = t; }
+      if (this._emitIntervals.length > 32) this._emitIntervals.shift();
+      this._emitOn = on;
+    }
+  }
+
+  /** 把 u_inc(y_j, t) 填進 out（sim 的每一列；板子後面與還沒到的地方是 0）。 */
+  _incidentRow(t, out) {
+    const cfg = this.sourceConfig, f = cfg.frequency;
+    out.fill(0);
+    if (!(f > 0) || !(cfg.amplitude > 0)) return;
+    const omega = 2 * Math.PI * f, phase = cfg.phase || 0, amp = cfg.amplitude;
+    const c = this._numericalPhaseSpeed(omega, this.waveSpeed);
+    const y0 = cfg.y || 0, dir = cfg.direction != null ? Math.sign(cfg.direction) || 1 : (y0 <= 0 ? 1 : -1);
+    const ramp = 0.5 / f;                                   // 連續波起頭／停止用半個週期平滑，避免陡峭波前
+    const pulse = this._sourceMode === 'pulse';
+    if (pulse && !this._pulseStarts) this._pulseStarts = [cfg.startTime || 0];
+    const starts = this._pulseStarts, intervals = this._emitIntervals || [];
+    const Ny = this.simGridSizeY, dy = this.dy, yBase = -this.domainHeight / 2 - this.visibleOffsetJ * dy;
+    for (let j = 0; j < Ny; j++) {
+      const s = dir * (yBase + j * dy - y0);               // 離造波板的距離（沿傳播方向）
+      if (s < -0.5 * dy) continue;
+      const tE = t - Math.max(0, s) / c;                    // 這一列的波是什麼時候從板子射出的
+      let v = 0;
+      if (pulse) {
+        for (let p = 0; p < starts.length; p++) {
+          const w = this._getPulseActiveWindow(tE - starts[p], f);
+          if (w.active) v += amp * w.envelope * Math.sin(omega * w.localT + phase);
+        }
+      } else {
+        for (let p = 0; p < intervals.length; p++) {
+          const iv = intervals[p];
+          if (tE < iv.on || (iv.off !== null && tE > iv.off)) continue;
+          let env = smoothstep(0, ramp, tE - iv.on);
+          if (iv.off !== null) env *= smoothstep(0, ramp, iv.off - tE);
+          v += amp * env * Math.sin(omega * (tE - (cfg.startTime || 0)) + phase);
+        }
+      }
+      out[j] = v;
+    }
+  }
+
+  // ── 折射區的背景場（2026-11-08：解決「側邊吸收帶把透射波吸掉、靠牆只剩入射波」的假象）──
+  //
+  // 原本整個折射區的波都算在散射場 u_s 裡，側邊吸收帶一吸，靠牆那一條就退回沒折射的入射波。
+  // 改成：背景場 B 在入射側＝入射平面波，在折射區＝解析算出來的透射波——
+  //   階梯：司乃耳定律定方向、穿透係數定振幅（legacy 用 ∂u/∂n 連續，flux form 用 c²∂u/∂n 連續）；
+  //   漸淺：WKB——切向波數 k_t 守恆、法向波數 k_n(s)=√(k(s)²−k_t²) 沿坡積分當相位、振幅照能量通量守恆。
+  // FDTD 只算 u_s = u − B；B 在各自區域內（近似）滿足離散方程，所以 forcing
+  //   f = α·∇²B − (B⁺ − 2B + B⁻) 只在分界線附近（階梯）或坡上（漸淺，WKB 的小殘差）不為 0，
+  // 散射場只剩「分界線的反射＋小修正」，側邊吸收帶吸的是這個，透射波本身完全不受影響。
+
+  /** 沿方向 (dx,dy) 的數值波數：解 sin²(ωΔt/2) = r²[sin²(kₓΔx/2)+sin²(k_yΔx/2)]（二分法）。回傳 k（1/m）。 */
+  _numericalK(omega, c, dx, dy) {
+    const r = (c * this.fixedDt) / this.dx, lhs = Math.sin(omega * this.fixedDt / 2) ** 2 / (r * r);
+    const h = this.dx / 2, fn = k => Math.sin(k * dx * h) ** 2 + Math.sin(k * dy * h) ** 2 - lhs;
+    let lo = 0, hi = Math.PI / this.dx * 0.999;
+    if (fn(hi) < 0) return omega / c;                       // 超出格子能解析的範圍，退回連續值
+    for (let it = 0; it < 50; it++) { const mid = (lo + hi) / 2; if (fn(mid) > 0) hi = mid; else lo = mid; }
+    return (lo + hi) / 2;
+  }
+
+  /**
+   * 建折射區背景場的表：每個 sim 格的 inZone、延遲 d（秒）、振幅 amp。
+   * 沒有折射區、或不是 analytic 線波源 → this._bg = null（回到純入射列的做法）。
+   */
+  _buildBackgroundTables() {
+    this._bgDirty = false; this._bg = null; this._fNow.fill(0);
+    const cfg = this.sourceConfig, rz = this._refractionZone;
+    if (!cfg || cfg.type !== 'line' || this._lineSourceInjectionMode !== 'analytic' || !rz || !(cfg.frequency > 0)) return;
+    const Nx = this.simGridSizeX, Ny = this.simGridSizeY, omega = 2 * Math.PI * cfg.frequency;
+    const c1 = this.waveSpeed, y0 = cfg.y || 0, dir = cfg.direction != null ? Math.sign(cfg.direction) || 1 : (y0 <= 0 ? 1 : -1);
+    const rad = (rz.angleDeg * Math.PI) / 180, nx = -Math.sin(rad), ny = Math.cos(rad), tx = Math.cos(rad), ty = Math.sin(rad);   // 法向（指向折射區）、切向
+    const ax = rz.anchorX, ay = rz.anchorY;
+    const cos1 = dir * ny, sin1 = dir * ty;                    // 入射方向 (0, dir) 對分界線的法向／切向分量
+    const useFlux = this._refractionSolverMode === 'fluxHarmonic' || this._refractionSolverMode === 'fluxArithmetic';
+    const c1n = omega / this._numericalK(omega, c1, 0, 1);     // 入射波沿 y 的數值相速度（跟 _incidentRow 一致）
+    const dA = (ay - y0) * dir / c1n;                          // 入射波走到錨點的延遲
+    const beach = rz.profile === 'beach', W = rz.rampWidth, rMin = rz.speedRatio;
+    const cOf = s => beach ? c1 * Math.sqrt(1 - (1 - rMin * rMin) * Math.min(1, Math.max(0, s) / W)) : c1 * rMin;
+    let kind = 'none', dirx = 0, diry = 0, c2n = 1, T = 0, kt = 0, k1n = 0;
+    if (cos1 > 1e-6) {
+      if (!beach) {
+        const c2 = c1 * rMin, s2 = (c2 / c1) * sin1;
+        if (Math.abs(s2) < 1) {
+          const cos2 = Math.sqrt(1 - s2 * s2);
+          dirx = s2 * tx + cos2 * nx; diry = s2 * ty + cos2 * ny;
+          // 折射區沿透射方向的數值相速度，再用它修正一次司乃耳（讓分界線上切向相位真的接得上）
+          const c2nA = omega / this._numericalK(omega, c2, dirx, diry);
+          const s2n = (c2nA / c1n) * sin1;
+          if (Math.abs(s2n) < 1) { const cos2n = Math.sqrt(1 - s2n * s2n); dirx = s2n * tx + cos2n * nx; diry = s2n * ty + cos2n * ny; c2n = omega / this._numericalK(omega, c2, dirx, diry);
+            const k1 = omega / c1n, k2 = omega / c2n, k1nn = k1 * cos1, k2nn = k2 * cos2n;
+            T = useFlux ? (2 * c1 * c1 * k1nn) / (c1 * c1 * k1nn + c2 * c2 * k2nn) : (2 * k1nn) / (k1nn + k2nn);
+            kind = 'step'; }
+        }
+      } else {
+        kind = 'beach'; kt = (omega / c1n) * sin1; k1n = (omega / c1n) * cos1;
+      }
+    }
+    if (kind === 'none') return;
+    // 漸淺：沿 s 的相位積分 Φ(s)=∫k_n ds 與振幅表（1 mm 一格，到岸線後再延伸 6 cm）
+    let phiTab = null, ampTab = null, ds = 0.001, nTab = 0;
+    if (kind === 'beach') {
+      nTab = Math.ceil((W + 0.06) / ds) + 1; phiTab = new Float64Array(nTab); ampTab = new Float64Array(nTab);
+      let phi = 0;
+      for (let i = 0; i < nTab; i++) {
+        const s = i * ds, c = cOf(s), k = this._numericalK(omega, c, 0, 1), kn = Math.sqrt(Math.max(k * k - kt * kt, 1e-6));   // 用格子的數值波數，殘差更小
+        phiTab[i] = phi;
+        ampTab[i] = useFlux ? Math.sqrt((c1 * c1 * k1n) / (c * c * kn)) : Math.sqrt(k1n / kn);   // 能量通量守恆
+        if (s > W) ampTab[i] *= 1 - smoothstep(0, 0.03, s - W);                                  // 岸線後漸漸收掉（海灘吸收）
+        phi += kn * ds;
+      }
+    }
+    const inZone = new Uint8Array(Nx * Ny), delay = new Float32Array(Nx * Ny), amp = new Float32Array(Nx * Ny);
+    const sArr = new Float32Array(Nx * Ny).fill(-1), cells = [];
+    for (let j = 0; j < Ny; j++) {
+      const y = -this.domainHeight / 2 + (j - this.visibleOffsetJ) * this.dy;
+      for (let i = 0; i < Nx; i++) {
+        const x = -this.domainWidth / 2 + (i - this.visibleOffsetI) * this.dx;
+        const s = (x - ax) * nx + (y - ay) * ny; if (s < 0) continue;
+        const k = j * Nx + i; inZone[k] = 1; cells.push(k); sArr[k] = s;
+        const l = (x - ax) * tx + (y - ay) * ty;
+        if (kind === 'step') { delay[k] = dA + ((x - ax) * dirx + (y - ay) * diry) / c2n; amp[k] = T; }
+        else { const ti = Math.min(nTab - 1, s / ds), i0 = Math.floor(ti), fr = ti - i0, i1 = Math.min(nTab - 1, i0 + 1);
+          delay[k] = dA + (kt * l + phiTab[i0] * (1 - fr) + phiTab[i1] * fr) / omega; amp[k] = ampTab[i0] * (1 - fr) + ampTab[i1] * fr; }
+      }
+    }
+    // forcing 要算的格子（act）：階梯＝背景在兩側都是離散方程的精確解，只有分界線附近 ±2 格有殘差；
+    // 漸淺＝WKB 是近似，整個坡都要算。need＝act 加外圍一圈（算 ∇²B 用）。這樣省掉大半計算量。
+    const active = new Uint8Array(Nx * Ny), need = new Uint8Array(Nx * Ny);
+    const nearIface = k => { const i = k % Nx, j = (k - i) / Nx; for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const kk = (j + dj) * Nx + i + di; if (kk >= 0 && kk < Nx * Ny && inZone[kk] !== inZone[k]) return true; } return false; };
+    for (let k = 0; k < Nx * Ny; k++) {
+      const i = k % Nx, j = (k - i) / Nx; if (i < 1 || j < 1 || i >= Nx - 1 || j >= Ny - 1) continue;
+      if (kind === 'beach') { if (inZone[k] || nearIface(k)) active[k] = 1; }
+      else if ((inZone[k] && sArr[k] <= 2.5 * this.dx) || nearIface(k)) active[k] = 1;
+    }
+    const act = [], needList = [];
+    for (let k = 0; k < Nx * Ny; k++) if (active[k]) { act.push(k); need[k] = 1; need[k - 1] = 1; need[k + 1] = 1; need[k - Nx] = 1; need[k + Nx] = 1; }
+    for (let k = 0; k < Nx * Ny; k++) if (need[k]) needList.push(k);
+    const cosd = new Float32Array(Nx * Ny), sind = new Float32Array(Nx * Ny);
+    for (const k of cells) { cosd[k] = Math.cos(omega * delay[k]); sind[k] = Math.sin(omega * delay[k]); }
+    this._bg = { kind, omega, inZone, delay, amp, cosd, sind, cells, act: Int32Array.from(act), need: Int32Array.from(needList), B0: new Float32Array(Nx * Ny), Bm: new Float32Array(Nx * Ny), Bp: new Float32Array(Nx * Ny) };
+  }
+
+  /** 目前時刻的發射「窗」：連續模式＝各個 on/off 時段，脈衝＝各次點發；給可分離的 sin 用。 */
+  _emitWindows(t) {
+    const cfg = this.sourceConfig, f = cfg.frequency, omega = 2 * Math.PI * f, phase = cfg.phase || 0, t0 = cfg.startTime || 0;
+    const out = [];
+    if (this._sourceMode === 'pulse') {
+      const starts = this._pulseStarts || [t0], burst = this._pulseCount / f, rampD = Math.min(0.5 / f, burst / 2);
+      for (const ps of starts) out.push({ S: Math.sin(omega * (t - ps) + phase), C: Math.cos(omega * (t - ps) + phase), on: ps, off: ps + burst, ramp: rampD, pulse: true });
+    } else {
+      const ramp = 0.5 / f;
+      for (const iv of this._emitIntervals || []) out.push({ S: Math.sin(omega * (t - t0) + phase), C: Math.cos(omega * (t - t0) + phase), on: iv.on, off: iv.off, ramp, pulse: false });
+    }
+    return out;
+  }
+
+  /** 背景場在 zone 格 k、時刻 t 的值（用 _emitWindows(t) 算好的窗）。 */
+  _bgZoneValue(k, t, wins) {
+    const bg = this._bg, d = bg.delay[k], tE = t - d; let v = 0;
+    for (let w = 0; w < wins.length; w++) {
+      const win = wins[w];
+      if (tE < win.on || (win.off !== null && tE > win.off)) continue;
+      // 快速路徑：連續波、已經過了起頭的平滑段 → 不用算 smoothstep
+      if (win.off === null && tE - win.on >= win.ramp) { v += win.S * bg.cosd[k] - win.C * bg.sind[k]; continue; }
+      let env = smoothstep(0, win.ramp, tE - win.on);
+      if (win.off !== null) env *= smoothstep(0, win.ramp, win.off - tE);
+      v += env * (win.S * bg.cosd[k] - win.C * bg.sind[k]);
+    }
+    return bg.amp[k] * v;
+  }
+
+  /** 算這個 substep 的 forcing f（只在 act 格），其餘格 forcing 為 0。 */
+  _computeBackgroundForcing(t) {
+    const bg = this._bg, Nx = this.simGridSizeX, dt = this.fixedDt, cfg = this.sourceConfig, amp = cfg.amplitude;
+    const { B0, Bm, Bp, inZone } = bg, now = this._incNow, prv = this._incPrev, nxt = this._incNext, f = this._fNow;
+    const w0 = this._emitWindows(t), wm = this._emitWindows(t - dt), wp = this._emitWindows(t + dt);
+    // B(t) 在 need 格（act 加外圍一圈）；B(t±dt) 只在 act 格。zone 格用透射／WKB，其餘用入射列
+    const needL = bg.need, need = bg.act;
+    for (let q = 0; q < needL.length; q++) { const k = needL[q]; B0[k] = inZone[k] ? amp * this._bgZoneValue(k, t, w0) : now[(k / Nx) | 0]; }
+    for (let q = 0; q < need.length; q++) {
+      const k = need[q];
+      if (inZone[k]) { Bm[k] = amp * this._bgZoneValue(k, t - dt, wm); Bp[k] = amp * this._bgZoneValue(k, t + dt, wp); }
+      else { const j = (k / Nx) | 0; Bm[k] = prv[j]; Bp[k] = nxt[j]; }
+    }
+    const useFlux = this._refractionSolverMode === 'fluxHarmonic' || this._refractionSolverMode === 'fluxArithmetic';
+    if (useFlux) {
+      const cX = this._refractionSolverMode === 'fluxArithmetic' ? this._c2FaceXArithmetic : this._c2FaceXHarmonic;
+      const cY = this._refractionSolverMode === 'fluxArithmetic' ? this._c2FaceYArithmetic : this._c2FaceYHarmonic;
+      for (let q = 0; q < need.length; q++) { const k = need[q], b = B0[k];
+        const fx = cX[k] * (B0[k + 1] - b) - cX[k - 1] * (b - B0[k - 1]), fy = cY[k] * (B0[k + Nx] - b) - cY[k - Nx] * (b - B0[k - Nx]);
+        f[k] = this._dtOverDx2 * (fx + fy) - (Bp[k] - 2 * b + Bm[k]); }
+    } else {
+      const al = this._alphaField;
+      for (let q = 0; q < need.length; q++) { const k = need[q], b = B0[k];
+        f[k] = al[k] * (B0[k - 1] + B0[k + 1] + B0[k - Nx] + B0[k + Nx] - 4 * b) - (Bp[k] - 2 * b + Bm[k]); }
+    }
+  }
+
+  /** 每個 substep 開頭：備好 t±dt 的入射列、入射波的離散 ∇²，以及折射區背景場的 forcing。 */
+  _prepareIncident(t) {
+    this._syncEmitState(t);
+    const now = this._incNow, nxt = this._incNext, prv = this._incPrev, lap = this._lapInc, Ny = this.simGridSizeY;
+    this._incidentRow(t, now);
+    this._incidentRow(t + this.fixedDt, nxt);
+    this._incidentRow(t - this.fixedDt, prv);
+    lap[0] = 0; lap[Ny - 1] = 0;
+    for (let j = 1; j < Ny - 1; j++) lap[j] = now[j - 1] + now[j + 1] - 2 * now[j];
+    if (this._bgDirty) this._buildBackgroundTables();
+    if (this._bg) this._computeBackgroundForcing(t);
+    this._incActive = true;
   }
 
   /**
@@ -1799,20 +2145,30 @@ export class FDTDWaveField {
       _dampingMap,
       _obstacleMask,
       _alphaField,
+      _incActive,
+      _incNext,
+      _lapInc,
     } = this;
+    // analytic 平面波：障礙物格 u_s = −u_inc；波速 ≠ c₀ 的格子多 (α − α₀)·∇²u_inc
+    //（有折射區背景場表時改用算好的 forcing 陣列 _fNow，見 _computeBackgroundForcing()）
+    const r0 = (this.waveSpeed * this.fixedDt) / this.dx, alpha0 = r0 * r0;
+    const fArr = _incActive && this._bg ? this._fNow : null;
 
     for (let j = 1; j < Ny - 1; j++) {
       const row = j * Nx;
+      const lapIncJ = _incActive && !fArr ? _lapInc[j] : 0, incNextJ = _incActive ? -_incNext[j] : 0;
       for (let i = 1; i < Nx - 1; i++) {
         const idx = row + i;
         if (_obstacleMask[idx]) {
-          next[idx] = useNeumann ? current[idx] : 0;
+          next[idx] = _incActive ? incNextJ : (useNeumann ? current[idx] : 0);
           continue;
         }
         const lap =
           current[idx - 1] + current[idx + 1] + current[idx - Nx] + current[idx + Nx] - 4 * current[idx];
         const sigma = _dampingMap[idx];
         let v = (2 - sigma) * current[idx] - (1 - sigma) * previous[idx] + _alphaField[idx] * lap;
+        if (fArr) v += fArr[idx];
+        else if (lapIncJ !== 0) v += (_alphaField[idx] - alpha0) * lapIncJ;
         v *= SAFETY_DAMPING_PER_SUBSTEP;
         next[idx] = v;
       }
@@ -1846,23 +2202,34 @@ export class FDTDWaveField {
       _dampingMap,
       _obstacleMask,
       _dtOverDx2,
+      _incActive,
+      _incNow,
+      _incNext,
     } = this;
     const c2FaceX = this._refractionSolverMode === 'fluxArithmetic' ? this._c2FaceXArithmetic : this._c2FaceXHarmonic;
     const c2FaceY = this._refractionSolverMode === 'fluxArithmetic' ? this._c2FaceYArithmetic : this._c2FaceYHarmonic;
+    const c0sq = this.waveSpeed * this.waveSpeed;   // analytic 平面波：forcing ＝ flux(u_inc) − c₀²∇²u_inc
+    const fArr = _incActive && this._bg ? this._fNow : null;   // 有折射區背景場表時用算好的 forcing
 
     for (let j = 1; j < Ny - 1; j++) {
       const row = j * Nx;
+      const incNextJ = _incActive ? -_incNext[j] : 0;
+      const dUp = _incActive && !fArr ? _incNow[j + 1] - _incNow[j] : 0, dDn = _incActive && !fArr ? _incNow[j] - _incNow[j - 1] : 0;
+      const baseInc = c0sq * (dUp - dDn);
       for (let i = 1; i < Nx - 1; i++) {
         const idx = row + i;
         if (_obstacleMask[idx]) {
-          next[idx] = useNeumann ? current[idx] : 0;
+          next[idx] = _incActive ? incNextJ : (useNeumann ? current[idx] : 0);
           continue;
         }
         const uC = current[idx];
         const fluxX = c2FaceX[idx] * (current[idx + 1] - uC) - c2FaceX[idx - 1] * (uC - current[idx - 1]);
         const fluxY = c2FaceY[idx] * (current[idx + Nx] - uC) - c2FaceY[idx - Nx] * (uC - current[idx - Nx]);
         const sigma = _dampingMap[idx];
-        let v = (2 - sigma) * uC - (1 - sigma) * previous[idx] + _dtOverDx2 * (fluxX + fluxY);        v *= SAFETY_DAMPING_PER_SUBSTEP;
+        let v = (2 - sigma) * uC - (1 - sigma) * previous[idx] + _dtOverDx2 * (fluxX + fluxY);
+        if (fArr) v += fArr[idx];
+        else if (dUp !== 0 || dDn !== 0) v += _dtOverDx2 * (c2FaceY[idx] * dUp - c2FaceY[idx - Nx] * dDn - baseInc);
+        v *= SAFETY_DAMPING_PER_SUBSTEP;
         next[idx] = v;
       }
     }
@@ -1878,7 +2245,8 @@ export class FDTDWaveField {
   }
 
   _stepFDTD() {
-    const useNeumann = this._reflectionBoundaryMode === 'neumannGhost' && this._ghostCount > 0;
+    // analytic 平面波模式下障礙物固定走 Dirichlet（u_s = −u_inc），實驗性的 Neumann ghost 不套用
+    const useNeumann = this._reflectionBoundaryMode === 'neumannGhost' && this._ghostCount > 0 && !this._incActive;
     const useFlux = this._refractionSolverMode === 'fluxHarmonic' || this._refractionSolverMode === 'fluxArithmetic';
 
     if (useNeumann) this._refreshGhostCells();
@@ -1893,11 +2261,31 @@ export class FDTDWaveField {
   /** 把 sim 網格中央的可視區裁切複製到 this.heights，render 層只讀這裡。 */
   _cropVisible() {
     const { gridSizeX, gridSizeY, simGridSizeX, visibleOffsetI, visibleOffsetJ, current, heights } = this;
+    // analytic 平面波：畫面＝散射場＋入射波（入射波只跟 y 有關，一列一個值）
+    const analytic = !!(this.sourceConfig && this.sourceConfig.type === 'line' && this._lineSourceInjectionMode === 'analytic');
+    const inc = this._incNow;
+    if (analytic) { this._syncEmitState(this.time); this._incidentRow(this.time, inc); }
+    // 板子背面：物理上有吸收帶在吸散射波，畫面則直接畫平（老師 2026-11-08）
+    let backFrom = -1, backTo = -1;
+    if (analytic) {
+      const cfg = this.sourceConfig, y0 = cfg.y || 0, dir = cfg.direction != null ? Math.sign(cfg.direction) || 1 : (y0 <= 0 ? 1 : -1);
+      for (let j = 0; j < gridSizeY; j++) { const y = -this.domainHeight / 2 + j * this.dy; if (dir * (y0 - y) > 0.5 * this.dy) { if (backFrom < 0) backFrom = j; backTo = j; } }
+    }
+    // 折射分頁：入射側只畫入射波（不畫分界線的部分反射，不然會跟入射波疊出鋸齒狀側向調變；
+    // 跟老師完美線圖「顯示反射分量」預設關閉一致）
+    const srcSide = analytic && this._hideSourceSideScatter ? this._zoneSourceSideVisible : null;
+    // 折射區背景場（透射波／WKB）：畫面＝u_s＋B，zone 格的 B 用表算，其餘用入射列
+    if (analytic && this._bgDirty) this._buildBackgroundTables();
+    const bg = analytic ? this._bg : null, wins = bg ? this._emitWindows(this.time) : null, ampA = bg ? this.sourceConfig.amplitude : 0;
     for (let j = 0; j < gridSizeY; j++) {
       const simRow = (j + visibleOffsetJ) * simGridSizeX + visibleOffsetI;
       const visRow = j * gridSizeX;
+      if (j >= backFrom && j <= backTo && backFrom >= 0) { heights.fill(0, visRow, visRow + gridSizeX); continue; }
+      const addRow = analytic ? inc[j + visibleOffsetJ] : 0;
       for (let i = 0; i < gridSizeX; i++) {
-        heights[visRow + i] = current[simRow + i];
+        const k = simRow + i;
+        const add = (bg && bg.inZone[k]) ? ampA * this._bgZoneValue(k, this.time, wins) : addRow;
+        heights[visRow + i] = (srcSide && srcSide[visRow + i]) ? add : current[k] + add;
       }
     }
   }
@@ -1937,6 +2325,7 @@ export class FDTDWaveField {
     this.heights.fill(0);
     this.time = 0;
     this._accumulator = 0;
+    this._emitIntervals = null; this._emitOn = null; this._pulseStarts = null; this._incActive = false;   // analytic 平面波的發射紀錄一起歸零
     // fdtd-163：setSourceConfig() 現在會保留舊的 sourceConfig.startTime
     // （避免「setSourceConfig 被呼叫就把 triggerPulse() 設過的時刻悄悄
     // 蓋掉」，見該函式說明）——但這代表如果 reset() 不順便清掉它，一個

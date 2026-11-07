@@ -26,6 +26,7 @@ import { WaterTank }           from '../src/render/tank/WaterTank.js';
 import { LinePlaneSource }     from '../src/render/LinePlaneSource.js';
 import { TopTeachingOverlay }  from '../src/render/TopTeachingOverlay.js';
 import { BOARD_Y }             from '../src/render/tank/ProjectionBoard.js';
+import { NodalLines }          from '../src/render/NodalLines.js';
 import * as THREE              from 'three';
 
 // ─── 常數 ─────────────────────────────────────────────────────────────────────
@@ -289,16 +290,20 @@ const linePlaneSource = new LinePlaneSource({
 // 三者互相獨立，可以任意組合（例如同時開 neumannGhost + fluxHarmonic），
 // 正式預設全部維持 legacy／hard，等老師完成肉眼 A/B 驗收後再決定要不要
 // 正式切換，這裡不預先幫忙下決定。
-const DEBUG_LINE_SOURCE_MODE = 'hard'; // 'hard' | 'velocity'
+// 2026-11-07：線波源預設改成 'analytic'（解析平面波＋只算散射場，見
+// FDTDWaveField.js 檔案開頭說明）——入射平面波在側邊不再被吸收帶拉彎，
+// 老師看到的「邊緣反射干擾」就是這個。?lineInjection=hard 可切回舊行為比較。
+const DEBUG_LINE_SOURCE_MODE = 'analytic'; // 'analytic' | 'hard' | 'velocity'
 const DEBUG_REFLECTION_BOUNDARY_MODE = 'legacy'; // 'legacy' | 'neumannGhost'
 const DEBUG_REFRACTION_SOLVER_MODE = 'legacy'; // 'legacy' | 'fluxHarmonic' | 'fluxArithmetic'
 
 const _debugParams = new URLSearchParams(window.location.search);
 
+const LINE_SOURCE_MODE_RAW = (_debugParams.get('lineInjection') || _debugParams.get('lineSourceMode') || DEBUG_LINE_SOURCE_MODE).toLowerCase();
 const LINE_SOURCE_MODE =
-  (_debugParams.get('lineInjection') || _debugParams.get('lineSourceMode') || DEBUG_LINE_SOURCE_MODE).toLowerCase() === 'velocity'
-    ? 'velocity'
-    : 'hard';
+  LINE_SOURCE_MODE_RAW === 'velocity' ? 'velocity' :
+  LINE_SOURCE_MODE_RAW === 'hard' ? 'hard' :
+  'analytic';
 
 const REFLECTION_BOUNDARY_MODE =
   (_debugParams.get('reflectionBoundary') || DEBUG_REFLECTION_BOUNDARY_MODE).toLowerCase() === 'neumannghost'
@@ -523,6 +528,7 @@ function setSourceType(type) {
   );
   const phaseCtrl = document.getElementById('phase-ctrl');
   if (phaseCtrl) phaseCtrl.hidden = (type !== 'double');
+  _syncNodalCtrlVisibility();
   // 線波源長度/位移控制已搬到左側「進階設定」（#adv-line-ctrl），
   // 顯示與否由 _updateModeUI() 統一處理，這裡不用再管。
 
@@ -825,13 +831,15 @@ const MODE_CONFIG = {
     // -完美線圖（原本只有俯視一個選項，這裡新增自由；不需要投影
     // 視角、也不需要側視）。'topteach' 是新的扁平化選項，見
     // btn-view-topteach-flat 的說明。
-    views: ['perspective', 'top', 'topteach'],
+    // 2026-11-08 老師：反射／折射也要有投影視角（入射波改解析平面波後，
+    // 投影面上的反射／折射圖樣乾淨了，值得放上去）。
+    views: ['perspective', 'top', 'projection', 'topteach'],
   },
   refraction: {
     experiment: 'refraction', sourceTabs: ['line'], forceSource: 'line',
     water: 'blue-fixed', light: 'area-fixed', timeMode: 'visible',
-    // 同反射模式的理由：自由、俯視、教學視角-完美線圖。
-    views: ['perspective', 'top', 'topteach'],
+    // 同反射模式的理由：自由、俯視、投影、教學視角-完美線圖。
+    views: ['perspective', 'top', 'projection', 'topteach'],
   },
   interference: {
     // 干涉模式：free 情境 + 強制雙點波源（不是獨立的 _experiment 值，
@@ -961,6 +969,9 @@ function _updateModeUI() {
   setHidden('adv-line-ctrl', _sourceType !== 'line');
   setHidden('adv-refl-pos', _teachingMode !== 'reflection');
   setHidden('adv-refr-pos', _teachingMode !== 'refraction');
+  // 折射分頁：入射側不畫分界線的反射分量（2026-11-08 老師：投影上的鋸齒就是它），其他分頁照常
+  field.setHideSourceSideScatter(_teachingMode === 'refraction');
+  _syncNodalCtrlVisibility();
 
   // 視角按鈕
   setHidden('btn-view-perspective', !cfg.views.includes('perspective'));
@@ -1071,6 +1082,29 @@ let _refractionAngle = 0;
 let _refractionAnchorY = 0;
 let _refractionSpeedRatio = 0.6;
 let _refractionGuideLineVisible = true; // 預設顯示
+// 2026-11-08 老師：折射「漸淺（海岸坡）」——分界線到岸線之間水深線性變淺、波速 c ∝ √h 遞減到
+// 「波速倍率」那個最淺值，岸線後面是吸波的海灘（見 FDTDWaveField.setRefractionZone 的 profile 說明）
+let _refractionProfile = 'step';   // 'step' | 'beach'
+let _refractionRampWidth = 0.16;   // 坡寬（公尺）
+document.querySelectorAll('.refr-profile-btn').forEach(b => b.addEventListener('click', () => {
+  _refractionProfile = b.dataset.profile === 'beach' ? 'beach' : 'step';
+  document.querySelectorAll('.refr-profile-btn').forEach(x => x.classList.toggle('active', x.dataset.profile === _refractionProfile));
+  const ramp = document.getElementById('refr-ramp-ctrl'); if (ramp) ramp.hidden = _refractionProfile !== 'beach';
+  // 老師 2026-11-08：這個實驗是「設計好的」，按下漸淺就是一組調好的參數，上課直接呈現、不用再調：
+  // 分界線 45°、位置 −0.02、最淺波速比 0.4、坡寬 0.16 m、頻率 1.5 Hz（波長夠長轉向才明顯）、連續波。
+  // 切回階梯：倍率回 0.6、角度回 30°（其他不動）。
+  if (_refractionProfile === 'beach') {
+    _setSliderValue('c-refr-angle', 45); _setSliderValue('c-refr-posy', -0.02); _setSliderValue('c-refr-ratio', 0.4);
+    _setSliderValue('c-refr-ramp', 0.16); _setSliderValue('c-f', 1.5);
+    document.querySelector('.source-mode-btn[data-mode="continuous"]')?.click();
+  } else { _setSliderValue('c-refr-ratio', 0.6); _setSliderValue('c-refr-angle', 30); }
+  _applyRefractionState(); _resetPhysicsAndReplay();
+}));
+document.getElementById('c-refr-ramp')?.addEventListener('input', e => {
+  _refractionRampWidth = parseFloat(e.target.value);
+  const v = document.getElementById('v-refr-ramp'); if (v) v.textContent = `${_refractionRampWidth.toFixed(2)} m`;
+  _applyRefractionState(); _resetPhysicsAndReplay();
+});
 
 // 透明波速區板：覆蓋整片可視水槽的大四邊形，靠 clipping plane 裁出
 // 「分界線哪一側」，不是照角度/端點另外算多邊形頂點——這樣不管角度
@@ -1111,6 +1145,20 @@ const refractionGuideLineMat = new THREE.MeshBasicMaterial({
 const refractionGuideLine = new THREE.Mesh(refractionGuideLineGeo, refractionGuideLineMat);
 refractionGuideLine.visible = false;
 sceneMgr.scene.add(refractionGuideLine);
+// 漸淺模式的「岸線」（坡的盡頭、海灘開始）：沙色細板，跟分界線同一套畫法
+const refractionShoreLine = new THREE.Mesh(
+  new THREE.BoxGeometry(1, REFRACTION_GUIDE_HEIGHT, REFRACTION_GUIDE_THICKNESS),
+  new THREE.MeshBasicMaterial({ color: 0xd9b36a, transparent: true, opacity: 0.9 })
+);
+refractionShoreLine.visible = false;
+sceneMgr.scene.add(refractionShoreLine);
+function _placeBoardLine(mesh, ep) {
+  const x1 = ep.p1.x, z1 = ep.p1.y, x2 = ep.p2.x, z2 = ep.p2.y;
+  mesh.scale.set(Math.hypot(x2 - x1, z2 - z1), 1, 1);
+  mesh.position.set((x1 + x2) / 2, REFRACTION_GUIDE_HEIGHT / 2, (z1 + z2) / 2);
+  mesh.rotation.set(0, -Math.atan2(z2 - z1, x2 - x1), 0);
+  mesh.visible = true;
+}
 
 function _updateRefractionZoneVisual() {
   const n = field.refractionZoneNormal;
@@ -1120,6 +1168,7 @@ function _updateRefractionZoneVisual() {
   if (!n || !a) {
     refractionZone.visible = false;
     refractionGuideLine.visible = false;
+    refractionShoreLine.visible = false;   // 離開折射分頁時岸線也要收掉
     return;
   }
 
@@ -1131,7 +1180,11 @@ function _updateRefractionZoneVisual() {
   refractionClipPlane.constant = -(n.x * a.x + n.y * a.y);
   refractionZone.visible = true;
 
-  if (ep && _refractionGuideLineVisible) {
+  // 投影視角時分界線／岸線不畫（跟進入投影視角時隱藏的規則一致）。_inProjectionView 是後面才宣告的 let，
+  // 初始化時滑桿 bind 會先呼叫到這裡，所以用 try 擋 TDZ。
+  let inProj = false; try { inProj = _inProjectionView; } catch (e) { inProj = false; }
+  const linesOk = _refractionGuideLineVisible && !inProj;
+  if (ep && linesOk) {
     const x1 = ep.p1.x, z1 = ep.p1.y;
     const x2 = ep.p2.x, z2 = ep.p2.y;
     const length = Math.hypot(x2 - x1, z2 - z1);
@@ -1146,13 +1199,22 @@ function _updateRefractionZoneVisual() {
   } else {
     refractionGuideLine.visible = false;
   }
+  // 岸線（只有漸淺模式有）：跟分界線一起顯示／隱藏
+  const shore = field.refractionShoreEndpoints;
+  if (shore && linesOk) _placeBoardLine(refractionShoreLine, shore);
+  else refractionShoreLine.visible = false;
 }
 
 function _applyRefractionState() {
   const active = _experiment === 'refraction' && _sourceType !== 'double';
+  // 漸淺用守恆的 flux form（∇·(c²∇u)，淺水波的正確形式）：波進淺水會自然「淺化放大」
+  // （能量通量守恆，振幅 ∝ h^(-1/4)），岸邊波看起來更明顯；階梯模式維持原本的 solver。
+  // Node 實測：legacy 岸邊振幅 2.1→1.3 mm 一路變小，fluxHarmonic 2.0→2.5 mm 變大，跟真水波一致。
+  field.setRefractionSolverMode(active && _refractionProfile === 'beach' ? 'fluxHarmonic' : REFRACTION_SOLVER_MODE);
   field.setRefractionZone({
     enabled: active, angleDeg: _refractionAngle, anchorY: _refractionAnchorY,
     speedRatio: _refractionSpeedRatio,
+    profile: _refractionProfile, rampWidth: _refractionRampWidth,
   });
   _updateRefractionZoneVisual();
   // 角度/位置/波速倍率變了，線波源的安全延伸範圍要跟著重算，理由同
@@ -1788,7 +1850,7 @@ function _projectionOccluders() {
     waterTank.vibrator._group, waterTank.vibrator2._group,
     waterTank.lineVibrator,
     waterTank.lightBar._group,
-    reflectorBoard, refractionZone, refractionGuideLine,
+    reflectorBoard, refractionZone, refractionGuideLine, refractionShoreLine,
     slitBarrierA, slitBarrierB,
   ];
 }
@@ -1983,6 +2045,62 @@ document.querySelectorAll('.light-btn').forEach(b => b.addEventListener('click',
 // 基礎模式才能點），但「切換分頁」這個動作本身，一律把投影面關閉
 // ——不管原本開著還是關著，切分頁後一定是關閉狀態，避免老師在反射/
 // 折射分頁忘記投影面還開著、水面渲染邏輯跟畫面認知對不上。
+// ── 節線／腹線（干涉分頁，2026-11-08 老師：標清楚）────────────────────────
+// 純渲染：讀 field 算好的雙波源位置、λ＝v/f、同相／反相，畫雙曲線＋標籤，
+// 貼水面一份（立體／俯視）、貼投影板一份（投影視角），不碰物理。
+const nodalLines = new NodalLines(sceneMgr.scene, {
+  waterY: 0.004, boardY: BOARD_Y + 0.002,
+  camera: sceneMgr.camera, overlayParent: sceneMgr.renderer.domElement.parentElement,   // 字是 HTML 疊層，跟介面同字級
+  canvas: sceneMgr.renderer.domElement,
+  avoidSelector: '.tank-transport, .mode-tab, #left-panel, #right-panel',   // 字不壓到播放鈕、分頁列、左右面板（面板是疊在 canvas 上的）
+});
+let _nodalOn = false;
+const elNodalBtn = document.getElementById('btn-nodal-lines');
+function _syncNodalBtn() {
+  if (!elNodalBtn) return;
+  elNodalBtn.classList.toggle('active', _nodalOn);
+  const v = document.getElementById('v-nodal-lines');
+  if (v) v.textContent = _nodalOn ? '顯示中（點擊關閉）' : '關閉（點擊顯示）';
+}
+elNodalBtn?.addEventListener('click', () => { _nodalOn = !_nodalOn; _syncNodalBtn(); });
+/** 節線／腹線在哪些情況有意義：干涉（雙點波源），或反射分頁的點波源（波源＋鏡像波源＝干涉） */
+function _nodalCase() {
+  const cfg = field.sourceConfig;
+  if (!cfg || cfg.enabled === false) return null;
+  if (_sourceType === 'double' && cfg.type === 'double' && field.doubleSourcePositions) {
+    const p = field.doubleSourcePositions;
+    return { f1: { x: p.leftX, y: cfg.y }, f2: { x: p.rightX, y: cfg.y }, reversed: !!cfg.reversed,
+      clip: { nx: 0, ny: 1, ax: 0, ay: cfg.y } };                     // 只畫波源前方
+  }
+  if (_teachingMode === 'reflection' && _sourceType === 'point' && cfg.type === 'point' && field.planeReflectorEndpoints) {
+    const ep = field.planeReflectorEndpoints, p1 = ep.p1, p2 = ep.p2;
+    const tx = p2.x - p1.x, ty = p2.y - p1.y, L = Math.hypot(tx, ty); if (!(L > 0)) return null;
+    let nx = -ty / L, ny = tx / L;                                     // 反射板法向量
+    const sd = (cfg.x - p1.x) * nx + (cfg.y - p1.y) * ny;              // 波源在哪一側
+    if (sd < 0) { nx = -nx; ny = -ny; }
+    // 反射板在格子上是 2～3 格厚的 u=0 帶，面向波源那一面比幾何線近約 1.25 格——
+    // 用 Node 跨 0°～60°、1.5／2.5 Hz 校正過（偏移後節線預測與模擬包絡最小處對齊）
+    const dist = Math.abs(sd) - 1.25 * field.dx;
+    // 鏡像波源；固定端反射（板子上 u = 0）鏡像反相 → 板子本身是節線
+    return { f1: { x: cfg.x, y: cfg.y }, f2: { x: cfg.x - 2 * dist * nx, y: cfg.y - 2 * dist * ny }, reversed: true,
+      clip: { nx, ny, ax: p1.x, ay: p1.y } };                           // 只畫波源這一側
+  }
+  return null;
+}
+function _syncNodalCtrlVisibility() {
+  const el = document.getElementById('nodal-ctrl'); if (!el) return;
+  el.hidden = !(_sourceType === 'double' || (_teachingMode === 'reflection' && _sourceType === 'point'));
+}
+function _updateNodalLines() {
+  const c = _nodalOn ? _nodalCase() : null;
+  nodalLines.setVisible(!!c, _inProjectionView);
+  if (c) {
+    const { halfWidth, halfHeight } = field.getDomainHalfExtents();
+    nodalLines.update({ ...c, lambda: field.waveSpeed / field.sourceConfig.frequency, halfW: halfWidth, halfH: halfHeight });
+  }
+  nodalLines.updateLabels();   // HTML 標籤每幀重新投影、重新擺（鏡頭會動）
+}
+
 const elProjToggle = document.getElementById('btn-projection-toggle');
 
 function _syncProjectionButtonUI(active) {
@@ -2039,6 +2157,7 @@ function loop(now) {
   clock.tick(Math.min(0.05, frameMs / 1000));
   waterMesh.updateFromField(field.heights);
   waterTank.projBoard.updateProjection(field.heights, GRID_SIZE, GRID_SIZE, field.dx, _currentLightMode, _sourceType, field.visibleObstacleMask);
+  _updateNodalLines();
 
   // 視角偏移檢測：若使用者拖離側視/俯視，自動恢復自由模式。投影視角
   // 不套用這套（沒有對應的 azimuth 基準可比對，見 _enterProjectionView()

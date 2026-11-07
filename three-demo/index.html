@@ -733,6 +733,17 @@ input[type="range"]::-moz-range-track {
       </div>
     </div>
 
+    <!-- 2026-11-08 老師：把節線／腹線標清楚——畫在水面與投影板上的雙曲線，
+         腹線實線、節線虛線，並標 ΔL。干涉（雙點波源）用；反射分頁的點波源
+         也是干涉（波源＋鏡像波源），所以那裡也顯示，由 main.js 控制顯隱。 -->
+    <div id="nodal-ctrl" hidden>
+      <div class="btn-group" style="margin-top:8px;">
+        <button class="toggle-btn" id="btn-nodal-lines">
+          ✦ 節線／腹線<br><span style="font-size:0.82em;font-weight:400" id="v-nodal-lines">關閉（點擊顯示）</span>
+        </button>
+      </div>
+    </div>
+
     <!-- 線波源設定：長度／位移已搬到左側「進階設定」（見 #adv-line-ctrl） -->
 
 
@@ -801,9 +812,26 @@ input[type="range"]::-moz-range-track {
         <span class="name">波速倍率</span>
         <span class="val" id="v-refr-ratio">0.6（淺水區）</span>
       </div>
-      <input type="range" id="c-refr-ratio" min="0.4" max="1.6" step="0.05" value="0.6" />
+      <input type="range" id="c-refr-ratio" min="0.3" max="1.6" step="0.05" value="0.6" />
       <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
         倍率 &lt; 1：淺水區（波速變慢）　倍率 = 1：無變化　倍率 &gt; 1：深水區（波速變快）
+      </div>
+      <!-- 2026-11-08 老師：折射要能做「漸淺」——從分界線往岸邊水深線性變淺（c ∝ √h），
+           波前一路轉到幾乎平行岸邊；岸線後面是吸收的海灘 -->
+      <div class="btn-group" style="margin-top:8px;">
+        <button class="toggle-btn refr-profile-btn active" data-profile="step">階梯<br><span style="font-size:0.82em;font-weight:400">一刀切</span></button>
+        <button class="toggle-btn refr-profile-btn" data-profile="beach">漸淺<br><span style="font-size:0.82em;font-weight:400">海岸坡</span></button>
+      </div>
+      <div id="refr-ramp-ctrl" hidden>
+        <div class="ctrl-row" style="margin-top:8px;">
+          <span class="name">坡寬（分界線→岸線）</span>
+          <span class="val" id="v-refr-ramp">0.16 m</span>
+        </div>
+        <input type="range" id="c-refr-ramp" min="0.04" max="0.25" step="0.01" value="0.16" />
+        <div style="font-size:0.78em; opacity:0.65; margin-top:4px;">
+          漸淺模式下「波速倍率」＝岸邊最淺處的波速比（0.3～0.5 轉向最明顯；太小波長會縮到格子解析不了）；
+          分界線角度 45°～60° 效果最好；岸線後面是會吸波的海灘。
+        </div>
       </div>
       <button class="tab-btn active" id="btn-refr-guideline-toggle" style="margin-top:8px; width:100%;">
         分界線：顯示中
